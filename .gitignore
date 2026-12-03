@@ -1,0 +1,24 @@
+# Python virtual environment & caches
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# Runtime logs & user secrets
+*.log
+scripts/MWVoiceAI.ini
+.env
+
+# Compiled binaries & MSVC build artifacts
+*.obj
+*.exp
+*.lib
+*.pdb
+*.ilk
+scripts/MWVoiceBridge.asi
+
+# Packaging & archives
+dist/
+build/
+*.zip

@@ -1,0 +1,151 @@
+{
+  "districts": [
+    {
+      "name": "Rosewood",
+      "center": [-1850.0, 20.0, 850.0],
+      "radius": 1400.0,
+      "description_en": "Southern suburban & university district with wide boulevards, loops, and campus shortcuts.",
+      "description_id": "Distrik selatan & area kampus dengan jalan lebar, bundaran, dan jalan pintas kampus."
+    },
+    {
+      "name": "Downtown Rockport",
+      "center": [1250.0, 15.0, -350.0],
+      "radius": 1350.0,
+      "description_en": "Dense northeastern urban grid with tight 90-degree turns, alleys, and highway ramps.",
+      "description_id": "Pusat kota timur laut yang padat dengan tikungan 90 derajat, gang sempit, dan akses tol."
+    },
+    {
+      "name": "Camden Beach",
+      "center": [-2600.0, 10.0, -1400.0],
+      "radius": 1350.0,
+      "description_en": "Western industrial docks, boardwalks, and coastal shipyard routes.",
+      "description_id": "Kawasan pelabuhan & pantai barat dengan area industri, dermaga, dan rute tepi laut."
+    },
+    {
+      "name": "Riverfront Stadium & Highway 99",
+      "center": [0.0, 20.0, 0.0],
+      "radius": 1200.0,
+      "description_en": "Central stadium interchange and high-speed ring highway connecting all three boroughs.",
+      "description_id": "Area stadion pusat dan jalur cepat Highway 99 yang menghubungkan ketiga wilayah."
+    }
+  ],
+  "tactical_spots": [
+    {
+      "id": "pb_rosewood_gas",
+      "type": "pursuit_breaker",
+      "name": "Rosewood Gas Station Canopy",
+      "district": "Rosewood",
+      "pos": [-1920.0, 18.0, 620.0],
+      "tip_en": "Smash through the fuel pumps to drop the roof on pursuing cruisers.",
+      "tip_id": "Tabrak pompa bensin untuk menjatuhkan kanopi ke mobil polisi di belakang."
+    },
+    {
+      "id": "pb_rosewood_watertower",
+      "type": "pursuit_breaker",
+      "name": "Rosewood College Water Tower",
+      "district": "Rosewood",
+      "pos": [-1560.0, 22.0, 1140.0],
+      "tip_en": "Hit the water tower supports on the campus cut-through to block the road.",
+      "tip_id": "Hantam tiang menara air di area kampus untuk memblokir kejaran polisi."
+    },
+    {
+      "id": "pb_rosewood_donut",
+      "type": "pursuit_breaker",
+      "name": "Rosewood Donut Shop Sign",
+      "district": "Rosewood",
+      "pos": [-2180.0, 18.0, 340.0],
+      "tip_en": "Take out the giant donut sign supports to wipe out heavy SUVs behind you.",
+      "tip_id": "Tabrak penyangga papan donat raksasa untuk menghancurkan SUV polisi di belakang."
+    },
+    {
+      "id": "pb_camden_shipyard",
+      "type": "pursuit_breaker",
+      "name": "Camden Docks Container Crane",
+      "district": "Camden Beach",
+      "pos": [-2740.0, 8.0, -1580.0],
+      "tip_en": "Cut into the shipyard crane zone to collapse cargo structures behind you.",
+      "tip_id": "Masuk ke area derek pelabuhan untuk merobohkan struktur kontainer ke arah polisi."
+    },
+    {
+      "id": "pb_downtown_bridge",
+      "type": "pursuit_breaker",
+      "name": "Rockport Downtown Scaffolding & Overpass",
+      "district": "Downtown Rockport",
+      "pos": [1340.0, 16.0, -490.0],
+      "tip_en": "Clip the scaffolding supports on the downtown avenue to cut line of sight.",
+      "tip_id": "Tabrak tiang perancah di jalan utama Downtown untuk memutus pandangan polisi."
+    },
+    {
+      "id": "pb_stadium_gazebo",
+      "type": "pursuit_breaker",
+      "name": "Stadium Plaza Pursuit Breaker",
+      "district": "Riverfront Stadium & Highway 99",
+      "pos": [110.0, 20.0, -240.0],
+      "tip_en": "Smash through the plaza structures outside Riverfront Stadium and jump onto Highway 99.",
+      "tip_id": "Hantam struktur plaza di luar Stadion Riverfront lalu langsung kabur ke Highway 99."
+    },
+    {
+      "id": "hs_rosewood_college",
+      "type": "hiding_spot",
+      "name": "Rosewood University Courtyard",
+      "district": "Rosewood",
+      "pos": [-1680.0, 24.0, 1290.0],
+      "tip_en": "Tucked behind campus buildings off the main patrol grid; ideal for fast cooldown.",
+      "tip_id": "Tersembunyi di belakang gedung kampus jauh dari patroli utama; sangat aman untuk cooldown."
+    },
+    {
+      "id": "hs_rosewood_park",
+      "type": "hiding_spot",
+      "name": "Rosewood Hillside Alley",
+      "district": "Rosewood",
+      "pos": [-2320.0, 22.0, 960.0],
+      "tip_en": "Elevated side alley overlooking the main avenue; kill your speed once out of sight.",
+      "tip_id": "Gang samping di area bukit Rosewood; langsung kurangi kecepatan begitu status evade aktif."
+    },
+    {
+      "id": "hs_camden_docks",
+      "type": "hiding_spot",
+      "name": "Camden Pier Warehouse Bay",
+      "district": "Camden Beach",
+      "pos": [-2910.0, 6.0, -1240.0],
+      "tip_en": "Dead-end loading bay at the docks that shields you from helicopter searchlights.",
+      "tip_id": "Area gudang tertutup di dermaga yang melindungi mobil dari sorotan helikopter polisi."
+    },
+    {
+      "id": "hs_downtown_parking",
+      "type": "hiding_spot",
+      "name": "Downtown Underground / Plaza Cover",
+      "district": "Downtown Rockport",
+      "pos": [1510.0, 14.0, -210.0],
+      "tip_en": "Covered plaza pocket in Downtown Rockport; great cover against chopper sightlines.",
+      "tip_id": "Area plaza beratap di Downtown Rockport; efektif menghindari penglihatan helikopter."
+    },
+    {
+      "id": "hs_stadium_tunnel",
+      "type": "hiding_spot",
+      "name": "Stadium Lower Service Bay",
+      "district": "Riverfront Stadium & Highway 99",
+      "pos": [-80.0, 14.0, 180.0],
+      "tip_en": "Lower service bay next to the stadium ring where patrols rarely enter during cooldown.",
+      "tip_id": "Jalur servis bawah di dekat Stadion Riverfront yang jarang dilewati patroli saat cooldown."
+    },
+    {
+      "id": "pb_rosewood_north_hwy99",
+      "type": "pursuit_breaker",
+      "name": "Rosewood North Highway 99 Ramp",
+      "district": "Rosewood",
+      "pos": [-2120.0, 110.0, 2380.0],
+      "tip_en": "Cut onto the Highway 99 ramp and smash roadside structures to break pursuit.",
+      "tip_id": "Masuk ke jalur tol Highway 99 utara dan hantam pembatas untuk memutus kejaran."
+    },
+    {
+      "id": "hs_rosewood_golf",
+      "type": "hiding_spot",
+      "name": "Rosewood Golf Club Escape Alley",
+      "district": "Rosewood",
+      "pos": [-1860.0, 150.0, 2080.0],
+      "tip_en": "Quiet parkway pocket near Rosewood Golf Club for quick cooldown.",
+      "tip_id": "Jalur samping tenang di area Rosewood Golf Club yang aman untuk cooldown cepat."
+    }
+  ]
+}

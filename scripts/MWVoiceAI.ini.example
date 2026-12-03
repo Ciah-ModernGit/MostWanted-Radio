@@ -1,0 +1,27 @@
+[VoiceAI]
+; Toggle inside the game: Options > Audio > AI Voice Radio (Off / On)
+Enabled=1
+
+; Language inside Options > Audio > AI Voice Language (English / Indonesia)
+Language=Indonesia
+
+; Push-To-Talk key (default: B)
+PushToTalkKey=B
+
+; Gemini Live API model & voices
+Model=gemini-3.8-live
+VoiceEn=Charon
+VoiceId=Charon
+
+; Sidecar behavior
+AutoLaunchSidecar=1
+HudNotifications=1
+RadioFilter=1
+; Independent AI Voice Output Volume (0..200%, adjustable in Options > Audio > AI Voice Volume)
+VoiceVolume=150
+; Live AI on-screen subtitles (0 = Off, 1 = On, toggleable via Options > Audio or voice command)
+Subtitles=1
+
+; Optional Gemini API key & endpoint override (if omitted, uses GEMINI_API_KEY env var)
+ApiKey=YOUR_GEMINI_API_KEY_HERE
+BaseUrl=https://generativelanguage.googleapis.com

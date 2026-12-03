@@ -1,0 +1,586 @@
+#include <windows.h>
+#include <d3d9.h>
+#include <stdint.h>
+#include <math.h>
+#include <stdio.h>
+#include <string.h>
+#include "config.h"
+#include "detour.h"
+#include "bridge.h"
+
+extern MWVoiceSharedMemory* g_shm;
+
+namespace {
+
+static InlineHook g_hookEndScene;
+static const uintptr_t kEndSceneHookAddr   = 0x006E75B6u; // 50 FF 92 A8 00 00 00 (push eax; call [edx+0xA8])
+static const uintptr_t kEndSceneReturnAddr = 0x006E75BDu;
+
+static DWORD g_lastVisibleTriggerMs = 0;
+static int   g_lastTriggerState = 0; // 1=ptt, 2=disabled hint
+static DWORD g_lastSubMs = 0;
+static uint32_t g_lastSubSeq = 0;
+static DWORD g_lastMusicBannerMs = 0;
+static uint32_t g_lastMusicBannerSeq = 0;
+static bool  g_loggedFirstOverlay = false;
+
+struct OverlayVertex {
+    float x, y, z, rhw;
+    DWORD color;
+};
+
+static const DWORD kOverlayFVF = D3DFVF_XYZRHW | D3DFVF_DIFFUSE;
+
+// Simple 5x7 column-major bitmap font (LSB = top row, 7 bits per column, 5 columns per char)
+struct Glyph5x7 {
+    char ch;
+    uint8_t cols[5];
+};
+
+static const Glyph5x7 kFont5x7[] = {
+    {' ', {0x00,0x00,0x00,0x00,0x00}},
+    {'!', {0x00,0x00,0x5F,0x00,0x00}},
+    {'"', {0x00,0x07,0x00,0x07,0x00}},
+    {'#', {0x14,0x7F,0x14,0x7F,0x14}},
+    {'$', {0x24,0x2A,0x7F,0x2A,0x12}},
+    {'%', {0x23,0x13,0x08,0x64,0x62}},
+    {'&', {0x36,0x49,0x55,0x22,0x50}},
+    {'\'', {0x00,0x05,0x03,0x00,0x00}},
+    {'(', {0x00,0x1C,0x22,0x41,0x00}},
+    {')', {0x00,0x41,0x22,0x1C,0x00}},
+    {'*', {0x14,0x08,0x3E,0x08,0x14}},
+    {'+', {0x08,0x08,0x3E,0x08,0x08}},
+    {',', {0x00,0x50,0x30,0x00,0x00}},
+    {'-', {0x08,0x08,0x08,0x08,0x08}},
+    {'.', {0x00,0x60,0x60,0x00,0x00}},
+    {'/', {0x20,0x10,0x08,0x04,0x02}},
+    {':', {0x00,0x36,0x36,0x00,0x00}},
+    {';', {0x00,0x56,0x36,0x00,0x00}},
+    {'<', {0x08,0x14,0x22,0x41,0x00}},
+    {'=', {0x14,0x14,0x14,0x14,0x14}},
+    {'>', {0x41,0x22,0x14,0x08,0x00}},
+    {'?', {0x02,0x01,0x51,0x09,0x06}},
+    {'[', {0x00,0x7F,0x41,0x41,0x00}},
+    {']', {0x00,0x41,0x41,0x7F,0x00}},
+    {'_', {0x40,0x40,0x40,0x40,0x40}},
+    {'|', {0x00,0x00,0x7F,0x00,0x00}},
+    {'~', {0x08,0x04,0x08,0x10,0x08}},
+    {'0', {0x3E,0x51,0x49,0x45,0x3E}},
+    {'1', {0x00,0x42,0x7F,0x40,0x00}},
+    {'2', {0x42,0x61,0x51,0x49,0x46}},
+    {'3', {0x21,0x41,0x45,0x4B,0x31}},
+    {'4', {0x18,0x14,0x12,0x7F,0x10}},
+    {'5', {0x27,0x45,0x45,0x45,0x39}},
+    {'6', {0x3C,0x4A,0x49,0x49,0x30}},
+    {'7', {0x01,0x71,0x09,0x05,0x03}},
+    {'8', {0x36,0x49,0x49,0x49,0x36}},
+    {'9', {0x06,0x49,0x49,0x29,0x1E}},
+    {'A', {0x7E,0x11,0x11,0x11,0x7E}},
+    {'B', {0x7F,0x49,0x49,0x49,0x36}},
+    {'C', {0x3E,0x41,0x41,0x41,0x22}},
+    {'D', {0x7F,0x41,0x41,0x22,0x1C}},
+    {'E', {0x7F,0x49,0x49,0x49,0x41}},
+    {'F', {0x7F,0x09,0x09,0x09,0x01}},
+    {'G', {0x3E,0x41,0x49,0x49,0x7A}},
+    {'H', {0x7F,0x08,0x08,0x08,0x7F}},
+    {'I', {0x00,0x41,0x7F,0x41,0x00}},
+    {'J', {0x20,0x40,0x41,0x3F,0x01}},
+    {'K', {0x7F,0x08,0x14,0x22,0x41}},
+    {'L', {0x7F,0x40,0x40,0x40,0x40}},
+    {'M', {0x7F,0x02,0x0C,0x02,0x7F}},
+    {'N', {0x7F,0x04,0x08,0x10,0x7F}},
+    {'O', {0x3E,0x41,0x41,0x41,0x3E}},
+    {'P', {0x7F,0x09,0x09,0x09,0x06}},
+    {'Q', {0x3E,0x41,0x51,0x21,0x5E}},
+    {'R', {0x7F,0x09,0x19,0x29,0x46}},
+    {'S', {0x46,0x49,0x49,0x49,0x31}},
+    {'T', {0x01,0x01,0x7F,0x01,0x01}},
+    {'U', {0x3F,0x40,0x40,0x40,0x3F}},
+    {'V', {0x1F,0x20,0x40,0x20,0x1F}},
+    {'W', {0x3F,0x40,0x38,0x40,0x3F}},
+    {'X', {0x63,0x14,0x08,0x14,0x63}},
+    {'Y', {0x07,0x08,0x70,0x08,0x07}},
+    {'Z', {0x61,0x51,0x49,0x45,0x43}},
+};
+
+static const uint8_t* FindGlyphCols(char ch) {
+    if (ch >= 'a' && ch <= 'z') ch = (char)(ch - 'a' + 'A');
+    for (size_t i = 0; i < sizeof(kFont5x7) / sizeof(kFont5x7[0]); ++i) {
+        if (kFont5x7[i].ch == ch) return kFont5x7[i].cols;
+    }
+    return kFont5x7[0].cols; // space fallback
+}
+
+struct VertexBatch {
+    OverlayVertex verts[20480];
+    int count = 0;
+
+    void PushQuad(float x, float y, float w, float h, DWORD color) {
+        if (count + 6 > (int)(sizeof(verts) / sizeof(verts[0]))) return;
+        float x0 = x - 0.5f;
+        float y0 = y - 0.5f;
+        float x1 = x0 + w;
+        float y1 = y0 + h;
+        verts[count++] = { x0, y0, 0.0f, 1.0f, color };
+        verts[count++] = { x1, y0, 0.0f, 1.0f, color };
+        verts[count++] = { x0, y1, 0.0f, 1.0f, color };
+        verts[count++] = { x1, y0, 0.0f, 1.0f, color };
+        verts[count++] = { x1, y1, 0.0f, 1.0f, color };
+        verts[count++] = { x0, y1, 0.0f, 1.0f, color };
+    }
+
+    void PushText(float x, float y, float scale, DWORD color, const char* text) {
+        if (!text) return;
+        float cursorX = x;
+        for (const char* p = text; *p; ++p) {
+            const uint8_t* cols = FindGlyphCols(*p);
+            for (int c = 0; c < 5; ++c) {
+                uint8_t colBits = cols[c];
+                if (colBits == 0) continue;
+                for (int r = 0; r < 7; ++r) {
+                    if (colBits & (1u << r)) {
+                        PushQuad(cursorX + c * scale, y + r * scale, scale, scale, color);
+                    }
+                }
+            }
+            cursorX += 6.0f * scale;
+        }
+    }
+};
+
+static int MeasureTextWidth(const char* text, float scale) {
+    if (!text || !*text) return 0;
+    int len = (int)strlen(text);
+    return (int)((len * 6 - 1) * scale);
+}
+
+static void DrawOverlayInternal(IDirect3DDevice9* dev) {
+    if (!dev || !g_shm || g_shm->magic != MW_VOICE_MAGIC) return;
+
+    DWORD now = GetTickCount();
+    int voiceOn = g_shm->voice_enabled;
+    int pttHeld = g_shm->ptt_held;
+    int langId = g_shm->language_id;
+
+    // Also detect raw PTT key press when voice_enabled == 0 so user sees why B isn't transmitting
+    bool rawPttDown = false;
+    int vk = g_shm->ptt_key_vk ? g_shm->ptt_key_vk : g_cfg.ptt_key_vk;
+    if (vk > 0 && (GetAsyncKeyState(vk) & 0x8000) != 0) {
+        HWND fg = GetForegroundWindow();
+        DWORD fgPid = 0;
+        if (fg) GetWindowThreadProcessId(fg, &fgPid);
+        if (fgPid == GetCurrentProcessId()) {
+            rawPttDown = true;
+        }
+    }
+
+    // Check sidecar freshness (5s heartbeat window)
+    int sidecarConn = g_shm->sidecar_connected;
+    int aiSpeaking = g_shm->ai_speaking;
+    if (sidecarConn != 0 && (uint32_t)(now - g_shm->sidecar_heartbeat_ms) > 5000u) {
+        sidecarConn = 0;
+        aiSpeaking = 0;
+    }
+
+    if (voiceOn && pttHeld) {
+        g_lastVisibleTriggerMs = now;
+        g_lastTriggerState = 1;
+    } else if (!voiceOn && rawPttDown) {
+        g_lastVisibleTriggerMs = now;
+        g_lastTriggerState = 2;
+    }
+
+    bool showRecentHint = (g_lastVisibleTriggerMs != 0 && (now - g_lastVisibleTriggerMs) < 900u);
+    bool visible = (voiceOn && (pttHeld || aiSpeaking)) || (!voiceOn && (rawPttDown || (showRecentHint && g_lastTriggerState == 2)));
+    bool gpsVisible = (g_shm->in_game != 0 && g_shm->gps_active != 0);
+
+    bool subVisible = false;
+    char subSafe[384] = {};
+    if (voiceOn && g_shm->subtitles_enabled != 0 && g_shm->subtitle_text[0] != '\0') {
+        if (aiSpeaking || g_shm->subtitle_seq != g_lastSubSeq) {
+            g_lastSubMs = now;
+            g_lastSubSeq = g_shm->subtitle_seq;
+        }
+        if (aiSpeaking || (g_lastSubMs != 0 && (now - g_lastSubMs) < 3500u)) {
+            subVisible = true;
+            for (int k = 0; k < 383; ++k) {
+                char c = g_shm->subtitle_text[k];
+                if (!c) break;
+                if (c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
+                subSafe[k] = c;
+            }
+        }
+    } else if (g_shm->subtitle_text[0] == '\0') {
+        g_lastSubMs = 0;
+    }
+
+    bool musicBannerVisible = false;
+    char musicSafe[96] = {};
+    if (g_shm->music_banner_seq != g_lastMusicBannerSeq) {
+        g_lastMusicBannerSeq = g_shm->music_banner_seq;
+        if (g_shm->music_banner_text[0] != '\0') {
+            g_lastMusicBannerMs = now;
+        }
+    }
+    if (g_lastMusicBannerMs != 0 && (now - g_lastMusicBannerMs) < 4500u && g_shm->music_banner_text[0] != '\0') {
+        musicBannerVisible = true;
+        for (int k = 0; k < 95; ++k) {
+            char c = g_shm->music_banner_text[k];
+            if (!c) break;
+            if (c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
+            musicSafe[k] = c;
+        }
+    }
+
+    if (!visible && !gpsVisible && !subVisible && !musicBannerVisible) return;
+
+    D3DVIEWPORT9 vp = {};
+    if (FAILED(dev->GetViewport(&vp)) || vp.Width < 320 || vp.Height < 200) {
+        return;
+    }
+
+    float scale = (vp.Width >= 1920) ? 2.5f : ((vp.Width >= 900) ? 2.0f : 1.5f);
+    float padY = 10.0f * (scale * 0.5f);
+    float text1H = 7.0f * scale;
+    float pillY = (float)vp.Y + 20.0f;
+    float pillH = 0.0f;
+
+    static VertexBatch batch;
+    batch.count = 0;
+
+    if (visible) {
+        char line1[96] = {};
+        char line2[72] = {};
+        DWORD accentColor = 0xFF00D2FF; // cyan default
+        bool animateWave = false;
+
+        if (!voiceOn) {
+            accentColor = 0xFFFFB300; // amber
+            if (langId == MW_LANG_INDONESIA) {
+                strcpy_s(line1, "AI RADIO OFF - AKTIFKAN DI OPTIONS > AUDIO");
+            } else {
+                strcpy_s(line1, "AI RADIO OFF - ENABLE IN OPTIONS > AUDIO");
+            }
+        } else if (pttHeld) {
+            if (sidecarConn == 2) {
+                accentColor = 0xFF00E676; // bright green-cyan
+                animateWave = true;
+                if (langId == MW_LANG_INDONESIA) {
+                    strcpy_s(line1, "MIC ON [B] - BICARA SEKARANG...");
+                } else {
+                    strcpy_s(line1, "MIC ON [B] - LISTENING...");
+                }
+            } else if (sidecarConn == 1) {
+                accentColor = 0xFFFFC107; // amber
+                if (langId == MW_LANG_INDONESIA) {
+                    strcpy_s(line1, "MIC [B] - MENGHUBUNGKAN GEMINI AI...");
+                } else {
+                    strcpy_s(line1, "MIC [B] - CONNECTING GEMINI AI...");
+                }
+            } else {
+                accentColor = 0xFFFF5252; // coral red
+                if (langId == MW_LANG_INDONESIA) {
+                    strcpy_s(line1, "MIC [B] - AI OFFLINE (CEK API KEY)");
+                } else {
+                    strcpy_s(line1, "MIC [B] - AI OFFLINE (CHECK API KEY)");
+                }
+                if (g_shm->sidecar_status_text[0] != '\0') {
+                    size_t k = 0;
+                    for (; k < sizeof(line2) - 1 && k < sizeof(g_shm->sidecar_status_text); ++k) {
+                        char c = g_shm->sidecar_status_text[k];
+                        if (!c) break;
+                        line2[k] = c;
+                    }
+                    line2[k] = '\0';
+                }
+            }
+        } else if (aiSpeaking) {
+            accentColor = 0xFF00D2FF; // cyan
+            animateWave = true;
+            if (langId == MW_LANG_INDONESIA) {
+                strcpy_s(line1, "AI RADIO [ID] - CROSSLINK MENJAWAB");
+            } else {
+                strcpy_s(line1, "AI RADIO [EN] - CROSSLINK SPEAKING");
+            }
+        }
+
+        int text1W = MeasureTextWidth(line1, scale);
+        int text2W = line2[0] ? MeasureTextWidth(line2, scale * 0.8f) : 0;
+        int maxTextW = (text1W > text2W) ? text1W : text2W;
+
+        float iconAreaW = 28.0f * (scale * 0.5f);
+        float waveAreaW = animateWave ? (36.0f * (scale * 0.5f)) : 0.0f;
+        float padX = 16.0f * (scale * 0.5f);
+
+        float pillW = padX * 2.0f + iconAreaW + (float)maxTextW + (animateWave ? (waveAreaW + 10.0f) : 0.0f);
+        float text2H = line2[0] ? (7.0f * scale * 0.8f + 6.0f) : 0.0f;
+        pillH = padY * 2.0f + text1H + text2H;
+
+        float pillX = (float)vp.X + ((float)vp.Width - pillW) * 0.5f;
+
+        // Outer shadow/border & dark translucent pill body
+        batch.PushQuad(pillX - 1.0f, pillY - 1.0f, pillW + 2.0f, pillH + 2.0f, 0xA0000000);
+        batch.PushQuad(pillX, pillY, pillW, pillH, 0xDC0C121C);
+        // Top & bottom thin accent bars
+        batch.PushQuad(pillX, pillY, pillW, 2.5f, accentColor);
+        batch.PushQuad(pillX, pillY + pillH - 2.0f, pillW, 2.0f, (accentColor & 0x00FFFFFF) | 0x88000000);
+
+        // Pulsing status dot on left
+        float pulse = 0.55f + 0.45f * sinf((float)now * 0.012f);
+        DWORD dotAlpha = (DWORD)(140.0f + 115.0f * pulse);
+        DWORD dotColor = (accentColor & 0x00FFFFFF) | (dotAlpha << 24);
+        float dotSize = 6.0f * scale;
+        float dotX = pillX + padX;
+        float dotY = pillY + padY + (text1H - dotSize) * 0.5f;
+        batch.PushQuad(dotX - 1.0f, dotY - 1.0f, dotSize + 2.0f, dotSize + 2.0f, (accentColor & 0x00FFFFFF) | 0x55000000);
+        batch.PushQuad(dotX, dotY, dotSize, dotSize, dotColor);
+
+        // Text line 1 (and optional line 2)
+        float textX = dotX + iconAreaW;
+        float textY = pillY + padY;
+        batch.PushText(textX, textY, scale, 0xFFF4F8FF, line1);
+        if (line2[0]) {
+            batch.PushText(textX, textY + text1H + 6.0f, scale * 0.8f, 0xFFFFB0B0, line2);
+        }
+
+        // Animated equalizer bars when active
+        if (animateWave) {
+            float wx = textX + (float)maxTextW + 12.0f;
+            float wyBase = textY + text1H;
+            for (int b = 0; b < 5; ++b) {
+                float hNorm = 0.25f + 0.75f * fabsf(sinf((float)now * 0.014f + (float)b * 1.15f));
+                float bh = text1H * hNorm;
+                if (bh < 2.0f) bh = 2.0f;
+                batch.PushQuad(wx + b * 6.0f, wyBase - bh, 3.5f, bh, accentColor);
+            }
+        }
+    }
+
+    if (gpsVisible) {
+        float dx = g_shm->gps_target[0] - g_shm->pos[0];
+        float dz = g_shm->gps_target[2] - g_shm->pos[2];
+        float dist = sqrtf(dx * dx + dz * dz);
+
+        float fx = g_shm->fwd[0];
+        float fz = g_shm->fwd[2];
+        float flen = sqrtf(fx * fx + fz * fz);
+        const char* dirStr = (langId == MW_LANG_INDONESIA) ? "LURUS" : "STRAIGHT";
+        if (flen > 1e-4f && dist > 1.0f) {
+            fx /= flen;
+            fz /= flen;
+            float ux = dx / dist;
+            float uz = dz / dist;
+            float dot = fx * ux + fz * uz;
+            float cross = fx * uz - fz * ux;
+            if (dot >= 0.85f) {
+                dirStr = (langId == MW_LANG_INDONESIA) ? "LURUS" : "STRAIGHT";
+            } else if (dot <= -0.75f) {
+                dirStr = (langId == MW_LANG_INDONESIA) ? "PUTAR BALIK" : "U-TURN";
+            } else if (cross >= 0.0f && dot >= 0.25f) {
+                dirStr = (langId == MW_LANG_INDONESIA) ? "SERONG KANAN >" : "BEAR RIGHT >";
+            } else if (cross >= 0.0f) {
+                dirStr = (langId == MW_LANG_INDONESIA) ? "BELOK KANAN >>" : "TURN RIGHT >>";
+            } else if (dot >= 0.25f) {
+                dirStr = (langId == MW_LANG_INDONESIA) ? "< SERONG KIRI" : "< BEAR LEFT";
+            } else {
+                dirStr = (langId == MW_LANG_INDONESIA) ? "<< BELOK KIRI" : "<< TURN LEFT";
+            }
+        }
+
+        char safeLbl[32] = {};
+        for (int k = 0; k < 28; ++k) {
+            char c = g_shm->gps_label[k];
+            if (!c) break;
+            if (c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
+            safeLbl[k] = c;
+        }
+        if (!safeLbl[0]) {
+            strcpy_s(safeLbl, "ESCAPE ROUTE");
+        }
+
+        char gpsText[96] = {};
+        sprintf_s(gpsText, "GPS: %s | %dM | %s", safeLbl, (int)(dist + 0.5f), dirStr);
+
+        float gpsScale = scale * 0.9f;
+        int gpsTextW = MeasureTextWidth(gpsText, gpsScale);
+        float gpsPadX = 14.0f * (scale * 0.5f);
+        float gpsPadY = 8.0f * (scale * 0.5f);
+        float gpsTextH = 7.0f * gpsScale;
+        float gpsW = gpsPadX * 2.0f + (float)gpsTextW;
+        float gpsH = gpsPadY * 2.0f + gpsTextH;
+        float gpsX = (float)vp.X + ((float)vp.Width - gpsW) * 0.5f;
+        float gpsY = visible ? (pillY + pillH + 10.0f) : ((float)vp.Y + 20.0f);
+
+        DWORD gpsAccent = 0xFFFF9100; // NFSMW tactical orange
+        batch.PushQuad(gpsX - 1.0f, gpsY - 1.0f, gpsW + 2.0f, gpsH + 2.0f, 0xA0000000);
+        batch.PushQuad(gpsX, gpsY, gpsW, gpsH, 0xDC121418);
+        batch.PushQuad(gpsX, gpsY, gpsW, 2.5f, gpsAccent);
+        batch.PushQuad(gpsX, gpsY + gpsH - 2.0f, gpsW, 2.0f, (gpsAccent & 0x00FFFFFF) | 0x88000000);
+        batch.PushText(gpsX + gpsPadX, gpsY + gpsPadY, gpsScale, 0xFFFFE0B2, gpsText);
+    }
+
+    if (musicBannerVisible) {
+        char musicLine[112] = {};
+        sprintf_s(musicLine, "YT MUSIC: %s", musicSafe);
+        float mScale = scale * 0.85f;
+        int mTextW = MeasureTextWidth(musicLine, mScale);
+        float mPadX = 14.0f * (scale * 0.5f);
+        float mPadY = 7.0f * (scale * 0.5f);
+        float mW = mPadX * 2.0f + (float)mTextW;
+        float mH = mPadY * 2.0f + 7.0f * mScale;
+        float mX = (float)vp.X + ((float)vp.Width - mW) * 0.5f;
+        float mY = (float)vp.Y + 20.0f;
+        if (visible) mY = pillY + pillH + 10.0f;
+        if (gpsVisible) mY += (scale * 0.9f * 7.0f + 16.0f * (scale * 0.5f) + 10.0f);
+
+        DWORD mAccent = 0xFFB388FF;
+        batch.PushQuad(mX - 1.0f, mY - 1.0f, mW + 2.0f, mH + 2.0f, 0xA0000000);
+        batch.PushQuad(mX, mY, mW, mH, 0xDC12101C);
+        batch.PushQuad(mX, mY, mW, 2.0f, mAccent);
+        batch.PushText(mX + mPadX, mY + mPadY, mScale, 0xFFE8DCFF, musicLine);
+    }
+
+    if (subVisible) {
+        float subScale = scale * 0.9f;
+        float lblScale = scale * 0.7f;
+        int maxCols = (int)(((float)vp.Width * 0.78f) / (6.0f * subScale));
+        if (maxCols < 36) maxCols = 36;
+        if (maxCols > 72) maxCols = 72;
+
+        char lines[3][80] = {};
+        int lineCount = 0;
+        const char* cur = subSafe;
+        while (*cur && lineCount < 3) {
+            while (*cur == ' ') ++cur;
+            if (!*cur) break;
+            int len = (int)strlen(cur);
+            if (len <= maxCols) {
+                int cpy = len < 79 ? len : 79;
+                memcpy(lines[lineCount], cur, cpy);
+                lines[lineCount][cpy] = '\0';
+                ++lineCount;
+                break;
+            }
+            int brk = maxCols;
+            while (brk > maxCols / 2 && cur[brk] != ' ') --brk;
+            if (cur[brk] != ' ') brk = maxCols;
+            int cpy = brk < 79 ? brk : 79;
+            memcpy(lines[lineCount], cur, cpy);
+            lines[lineCount][cpy] = '\0';
+            ++lineCount;
+            cur += brk;
+        }
+
+        if (lineCount > 0) {
+            const char* spkLbl = "CROSSLINK:";
+            int maxW = MeasureTextWidth(spkLbl, lblScale);
+            for (int i = 0; i < lineCount; ++i) {
+                int lw = MeasureTextWidth(lines[i], subScale);
+                if (lw > maxW) maxW = lw;
+            }
+            float subPadX = 18.0f * (scale * 0.5f);
+            float subPadY = 9.0f * (scale * 0.5f);
+            float lblH = 7.0f * lblScale;
+            float lineH = 7.0f * subScale;
+            float lineGap = 6.0f;
+            float subW = subPadX * 2.0f + (float)maxW;
+            float subH = subPadY * 2.0f + lblH + 5.0f + (float)lineCount * lineH + (float)(lineCount - 1) * lineGap;
+            float subX = (float)vp.X + ((float)vp.Width - subW) * 0.5f;
+            float subY = (float)vp.Y + (float)vp.Height - subH - 26.0f;
+
+            DWORD subAccent = 0xFF00D2FF;
+            batch.PushQuad(subX - 1.0f, subY - 1.0f, subW + 2.0f, subH + 2.0f, 0xB0000000);
+            batch.PushQuad(subX, subY, subW, subH, 0xD80A101A);
+            batch.PushQuad(subX, subY, subW, 2.0f, subAccent);
+
+            batch.PushText(subX + subPadX, subY + subPadY, lblScale, 0xFF5CE1FF, spkLbl);
+            float ly = subY + subPadY + lblH + 5.0f;
+            for (int i = 0; i < lineCount; ++i) {
+                int lw = MeasureTextWidth(lines[i], subScale);
+                float lx = subX + (subW - (float)lw) * 0.5f;
+                batch.PushText(lx, ly, subScale, 0xFFF6FAFF, lines[i]);
+                ly += lineH + lineGap;
+            }
+        }
+    }
+
+    IDirect3DStateBlock9* sb = nullptr;
+    if (FAILED(dev->CreateStateBlock(D3DSBT_ALL, &sb)) || !sb) {
+        return;
+    }
+    sb->Capture();
+
+    dev->SetVertexShader(nullptr);
+    dev->SetPixelShader(nullptr);
+    dev->SetTexture(0, nullptr);
+    dev->SetFVF(kOverlayFVF);
+    dev->SetRenderState(D3DRS_ZENABLE, D3DZB_FALSE);
+    dev->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
+    dev->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
+    dev->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_SRCALPHA);
+    dev->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
+    dev->SetRenderState(D3DRS_SEPARATEALPHABLENDENABLE, FALSE);
+    dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+    dev->SetRenderState(D3DRS_LIGHTING, FALSE);
+    dev->SetRenderState(D3DRS_FOGENABLE, FALSE);
+    dev->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
+    dev->SetRenderState(D3DRS_SRGBWRITEENABLE, FALSE);
+    dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+    dev->SetRenderState(D3DRS_FILLMODE, D3DFILL_SOLID);
+    dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+    dev->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_DIFFUSE);
+    dev->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
+    dev->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_DIFFUSE);
+
+    if (batch.count >= 3) {
+        dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, (UINT)(batch.count / 3), batch.verts, sizeof(OverlayVertex));
+    }
+
+    sb->Apply();
+    sb->Release();
+
+    if (!g_loggedFirstOverlay) {
+        g_loggedFirstOverlay = true;
+        LogMsg("D3D9 overlay rendered OK (%lux%lu)", (unsigned long)vp.Width, (unsigned long)vp.Height);
+    }
+}
+
+static void DrawOverlaySafe(IDirect3DDevice9* dev) {
+    __try {
+        DrawOverlayInternal(dev);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+static HRESULT __stdcall DrawOverlayAndCallEndScene(IDirect3DDevice9* dev) {
+    DrawOverlaySafe(dev);
+    return dev->EndScene();
+}
+
+static __declspec(naked) void Hook_BeforeEndScene() {
+    __asm {
+        push eax
+        call DrawOverlayAndCallEndScene
+        jmp  kEndSceneReturnAddr
+    }
+}
+
+} // namespace
+
+bool InstallOverlayHook() {
+    const uint8_t expected[7] = { 0x50, 0xFF, 0x92, 0xA8, 0x00, 0x00, 0x00 };
+    if (memcmp((const void*)kEndSceneHookAddr, expected, sizeof(expected)) != 0) {
+        LogMsg("Overlay hook aborted: unexpected bytes at 0x%08X", (unsigned)kEndSceneHookAddr);
+        return false;
+    }
+    if (!g_hookEndScene.Install(kEndSceneHookAddr, (void*)&Hook_BeforeEndScene, 7)) {
+        LogMsg("Failed to install D3D9 EndScene overlay hook!");
+        return false;
+    }
+    LogMsg("D3D9 EndScene overlay hook installed at 0x%08X", (unsigned)kEndSceneHookAddr);
+    return true;
+}
+
+void UninstallOverlayHook() {
+    g_hookEndScene.Uninstall();
+}

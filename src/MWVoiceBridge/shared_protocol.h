@@ -32,6 +32,9 @@ enum MWCommandType : int32_t {
     MW_CMD_SET_LANG = 4,
     MW_CMD_SET_VOICE_VOL = 5,
     MW_CMD_SET_SUBTITLES = 6,
+    MW_CMD_HACK_VEHICLE = 7,
+    MW_CMD_OVERCLOCK_NITRO = 8,
+    MW_CMD_CALL_FRIEND_RAM = 9,
 };
 
 enum MWMusicCmdType : int32_t {
@@ -190,6 +193,34 @@ struct MWVoiceSharedMemory {
     char subtitle_text[384];      /* sanitized ASCII live transcript */
     uint32_t music_banner_seq;    /* incremented when YouTube song starts */
     char music_banner_text[96];   /* e.g. "Linkin Park - In The End" */
+
+    /* Vehicle ECU Hack Pop-Up & Live Countdown State (80 bytes, total 5752) */
+    int32_t  hack_active;         /* 0/1 while target vehicle is under emergency brake hack */
+    uint32_t hack_seq;            /* incremented each time a hack triggers */
+    float    hack_remaining_sec;  /* 3.0 -> 0.0 live countdown */
+    float    hack_cooldown_sec;   /* 20.0 -> 0.0 cooldown remaining */
+    char     hack_popup_text[64]; /* e.g. "KENDARAAN RAZOR DIBERHENTIKAN 3 DETIK!" */
+
+    /* Overclock Nitro & Slipstream Draft Assist State (128 bytes, total 5880) */
+    int32_t  overclock_active;         /* 0/1 during 2.5s turbo overboost */
+    uint32_t overclock_seq;            /* incremented when Overclock Nitro triggers */
+    float    overclock_remaining_sec;  /* 2.5 -> 0.0 */
+    float    overclock_cooldown_sec;   /* 30.0 -> 0.0 */
+    char     overclock_popup_text[64]; /* e.g. "+40% NITRO PURGE & TURBO OVERBOOST!" */
+
+    int32_t  slipstream_active;        /* 0=off, 1=drafting, 2=slingshot boost */
+    uint32_t slipstream_slingshot_seq; /* incremented when 100% slingshot fires */
+    float    slipstream_charge;        /* 0.0 .. 1.0 */
+    float    slipstream_dist_m;        /* distance to drafted rival */
+    char     slipstream_target[32];    /* rival name being drafted */
+
+    /* Crew Ambush ("Call a Friend to Ram Target") State (84 bytes, total 5964) */
+    int32_t  ambush_active;        /* 0/1 while friend car is intercepting */
+    uint32_t ambush_seq;           /* incremented when friend is dispatched */
+    uint32_t ambush_hit_seq;       /* incremented when friend impacts target */
+    float    ambush_remaining_sec; /* 10.0 -> 0.0 */
+    float    ambush_cooldown_sec;  /* 30.0 -> 0.0 */
+    char     ambush_popup_text[64];/* e.g. "TEMAN (SUV) MENGEJAR RAZOR!" */
 };
 
 #pragma pack(pop)
@@ -198,4 +229,4 @@ static_assert(sizeof(MWRacerEntry) == 144, "MWRacerEntry size mismatch");
 static_assert(sizeof(MWTrackEntry) == 84, "MWTrackEntry size mismatch");
 static_assert(sizeof(MWCopEntry) == 20, "MWCopEntry size mismatch");
 static_assert(sizeof(MWRoadblockEntry) == 28, "MWRoadblockEntry size mismatch");
-static_assert(sizeof(MWVoiceSharedMemory) == 5672, "MWVoiceSharedMemory size mismatch");
+static_assert(sizeof(MWVoiceSharedMemory) == 5964, "MWVoiceSharedMemory size mismatch");

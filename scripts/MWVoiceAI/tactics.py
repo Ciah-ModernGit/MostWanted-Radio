@@ -327,6 +327,13 @@ def analyze_race(snap: Optional[TelemetrySnapshot]) -> Dict[str, Any]:
         "leader_p1": leader_p1,
         "rival_ahead": _fmt_rival(nearest_ahead),
         "rival_behind": _fmt_rival(nearest_behind),
+        "slipstream": {
+            "active": snap.slipstream_active > 0,
+            "mode": "slingshot" if snap.slipstream_active == 2 else ("drafting" if snap.slipstream_active == 1 else "none"),
+            "target": snap.slipstream_target or None,
+            "charge_pct": int(round(max(0.0, min(1.0, snap.slipstream_charge)) * 100.0)),
+            "dist_m": round(snap.slipstream_dist_m, 1),
+        },
         "standings": standings,
         "all_rivals": [_fmt_rival(r) for r in sorted(rivals, key=lambda x: (x.rank if x.rank > 0 else 99, x.dist_3d))],
     }
@@ -638,3 +645,285 @@ def match_music_track(tracks: List[TrackSnap], query: str) -> Optional[TrackSnap
             best_hits = hits
             best_track = t
     return best_track if best_hits > 0 else None
+
+
+def resolve_hack_target(
+    snap: Optional[TelemetrySnapshot],
+    target_query: str = "",
+) -> Dict[str, Any]:
+    """Resolve an enemy racer or police car target for the 3-second ECU brake hack."""
+    if snap is None or not snap.in_game:
+        return {"ok": False, "error": "not_in_game"}
+
+    raw_q = (target_query or "").strip().lower()
+    # Strip polite filler words if the model passes phrase fragments
+    for noise in ("kendaraan", "mobil", "vehicle", "car", "dan matikan mesinnya", "matikan mesin", "musuh"):
+        raw_q = raw_q.replace(noise, " ")
+    q = " ".join(raw_q.split())
+
+    rivals = [r for r in snap.racers if not r.is_player]
+    ground_cops = [c for c in snap.cops if not c.is_heli]
+
+    def _cop_result() -> Dict[str, Any]:
+        if not ground_cops:
+            return {"ok": False, "error": "Tidak ada mobil polisi aktif di sekitar sekarang."}
+        nearest_cop = min(ground_cops, key=lambda c: c.dist_m)
+        cop_label = "POLICE" if snap.language_id == 0 else "POLISI"
+        return {
+            "ok": True,
+            "target_kind": -2,
+            "target_name": cop_label,
+            "rank": 0,
+            "car_model": "Police Interceptor",
+            "dist_m": round(nearest_cop.dist_m, 1),
+            "is_cop": True,
+        }
+
+    def _racer_result(r: Any, kind: int) -> Dict[str, Any]:
+        return {
+            "ok": True,
+            "target_kind": kind,
+            "target_name": r.name,
+            "rank": r.rank,
+            "car_model": format_car_model(r.car_model),
+            "dist_m": round(r.dist_3d, 1),
+            "is_cop": False,
+        }
+
+    # 1. Explicit police target
+    if any(k in q for k in ("polisi", "cop", "police", "patroli")):
+        return _cop_result()
+
+    # 2. Explicit rank target (P1..P8, posisi 1..8, leader, pertama)
+    rank_req: Optional[int] = None
+    if any(k in q for k in ("p1", "posisi 1", "juara 1", "leader", "pertama", "terdepan", "first")):
+        rank_req = 1
+    else:
+        for d in range(2, 9):
+            if f"p{d}" in q or f"posisi {d}" in q or f"juara {d}" in q or f"#{d}" in q:
+                rank_req = d
+                break
+
+    if rank_req is not None:
+        player_at_rank = next((r for r in snap.racers if r.is_player and r.rank == rank_req), None)
+        if player_at_rank is not None:
+            return {"ok": False, "error": f"Kamu sendiri sedang berada di posisi P{rank_req}!"}
+        rival_at_rank = next((r for r in rivals if r.rank == rank_req), None)
+        if rival_at_rank is not None:
+            return _racer_result(rival_at_rank, rank_req)
+        return {"ok": False, "error": f"Pembalap lawan di posisi P{rank_req} tidak ditemukan."}
+
+    # 3. Directional target (depan/ahead, belakang/behind)
+    if any(k in q for k in ("depan", "ahead", "front")):
+        ahead = [r for r in rivals if r.signed_ahead_m > 0]
+        if ahead:
+            return _racer_result(min(ahead, key=lambda r: r.dist_3d), 0)
+        if ground_cops:
+            return _cop_result()
+        return {"ok": False, "error": "Tidak ada kendaraan lawan di depan kamu."}
+
+    if any(k in q for k in ("belakang", "behind", "rear")):
+        behind = [r for r in rivals if r.signed_ahead_m <= 0]
+        if behind:
+            return _racer_result(min(behind, key=lambda r: r.dist_3d), 0)
+        if ground_cops:
+            return _cop_result()
+        return {"ok": False, "error": "Tidak ada kendaraan lawan di belakang kamu."}
+
+    # 4. Name or car model match (when q is specific and not generic nearest/enemy)
+    generic_words = {"", "lawan", "terdekat", "nearest", "enemy", "rival", "closest"}
+    if q and q not in generic_words:
+        for r in rivals:
+            if q in r.name.lower() or q in r.car_model.lower() or q in format_car_model(r.car_model).lower():
+                return _racer_result(r, 0)
+        # Try token-by-token match (e.g. "si razor")
+        for tok in q.split():
+            if len(tok) < 2 or tok in generic_words or tok in ("si", "yang", "the"):
+                continue
+            for r in rivals:
+                if tok in r.name.lower() or tok in r.car_model.lower():
+                    return _racer_result(r, 0)
+        return {"ok": False, "error": f"Target kendaraan '{target_query}' tidak ditemukan di radar."}
+
+    # 5. Generic / empty query -> closest enemy ahead, else closest rival, else nearest cop
+    if rivals:
+        ahead = [r for r in rivals if r.signed_ahead_m > 0]
+        best = min(ahead, key=lambda r: r.dist_3d) if ahead else min(rivals, key=lambda r: r.dist_3d)
+        return _racer_result(best, -1)
+    if ground_cops:
+        return _cop_result()
+    return {"ok": False, "error": "Tidak ada kendaraan musuh atau polisi di radar untuk di-hack."}
+
+
+class ProactiveAlertMonitor:
+    """Hands-free edge-triggered tactical radio alert monitor (no PTT required)."""
+
+    def __init__(self, global_cooldown_sec: float = 8.0):
+        self.global_cooldown_sec = float(global_cooldown_sec)
+        self.reset()
+
+    def reset(self):
+        self._initialized = False
+        self._last_global_alert_at = 0.0
+        self._event_cooldowns: Dict[str, float] = {}
+        self._prev_blown_tires = 0
+        self._prev_damaged_wheels = 0
+        self._prev_heli_present = False
+        self._prev_in_race = False
+        self._prev_player_rank = 0
+
+    def _can_fire(self, event_name: str, now: float, event_cd: float, min_global_cd: Optional[float] = None) -> bool:
+        g_cd = self.global_cooldown_sec if min_global_cd is None else float(min_global_cd)
+        if self._last_global_alert_at > 0.0 and (now - self._last_global_alert_at) < g_cd:
+            return False
+        last_ev = self._event_cooldowns.get(event_name, 0.0)
+        if last_ev > 0.0 and (now - last_ev) < event_cd:
+            return False
+        return True
+
+    def _record_fire(self, event_name: str, now: float):
+        self._last_global_alert_at = now
+        self._event_cooldowns[event_name] = now
+
+    def check(self, snap: Optional[TelemetrySnapshot], now: float, language_id: int) -> Optional[Dict[str, Any]]:
+        if snap is None or not snap.in_game:
+            self.reset()
+            return None
+        if snap.is_paused:
+            return None
+
+        damaged_wheels = sum(1 for d in (snap.player_tire_damage or ()) if int(d) > 0)
+        blown = int(snap.player_blown_tires)
+        heli = bool(snap.in_pursuit and snap.heli_present)
+        in_race = bool(snap.in_race)
+        player_rank = int(snap.player_rank)
+
+        if not self._initialized:
+            self._initialized = True
+            self._prev_blown_tires = blown
+            self._prev_damaged_wheels = damaged_wheels
+            self._prev_heli_present = heli
+            self._prev_in_race = in_race
+            self._prev_player_rank = player_rank
+            return None
+
+        is_en = (language_id == 0)
+        selected: Optional[Dict[str, Any]] = None
+
+        # Priority 1: Blown or punctured player tire
+        if (blown > self._prev_blown_tires or damaged_wheels > self._prev_damaged_wheels) and self._can_fire(
+            "tire_damaged", now, event_cd=6.0, min_global_cd=3.0
+        ):
+            bad_wheels = [
+                _WHEEL_LABELS[i]
+                for i, dmg in enumerate(snap.player_tire_damage or ())
+                if i < len(_WHEEL_LABELS) and int(dmg) > 0
+            ]
+            wheel_str = ", ".join(bad_wheels) if bad_wheels else ("tire" if is_en else "ban")
+            self._record_fire("tire_damaged", now)
+            if is_en:
+                selected = {
+                    "event": "tire_damaged",
+                    "hud_banner": f"ALERT: TIRE BLOWN ({wheel_str.upper()})",
+                    "prompt": f"[PROACTIVE ALERT] Driver's tire just punctured/blew out ({wheel_str}, total {blown} blown). Deliver an immediate 1-sentence cockpit warning advising how to recover.",
+                }
+            else:
+                selected = {
+                    "event": "tire_damaged",
+                    "hud_banner": f"PERINGATAN: BAN PECAH ({wheel_str.upper()})",
+                    "prompt": f"[ALERT PROAKTIF] Ban pemain baru saja bocor/pecah ({wheel_str}, total {blown} pecah). Berikan peringatan radio kokpit super singkat (1 kalimat tegas) tentang kondisi ban & pengendalian!",
+                }
+
+        # Priority 2: Roadblock < 200m ahead
+        if selected is None and snap.roadblocks:
+            rbs_ahead = []
+            for rb in snap.roadblocks:
+                if rb.dist_m < 200.0:
+                    b = _bearing_info(snap.pos, snap.fwd, rb.pos)
+                    if b["dot_fwd"] > 0.35:
+                        rbs_ahead.append((rb.dist_m, b))
+            if rbs_ahead and self._can_fire("roadblock_ahead", now, event_cd=14.0):
+                dist_m, bearing = min(rbs_ahead, key=lambda x: x[0])
+                d_int = int(round(dist_m))
+                self._record_fire("roadblock_ahead", now)
+                if is_en:
+                    selected = {
+                        "event": "roadblock_ahead",
+                        "dist_m": round(dist_m, 1),
+                        "hud_banner": f"ALERT: ROADBLOCK {d_int}M AHEAD!",
+                        "prompt": f"[PROACTIVE ALERT] Police roadblock detected {d_int} meters {bearing['relative_dir_en']} ahead! Give a sharp 1-sentence warning to dodge the rear/edges.",
+                    }
+                else:
+                    selected = {
+                        "event": "roadblock_ahead",
+                        "dist_m": round(dist_m, 1),
+                        "hud_banner": f"AWAS: ROADBLOCK {d_int}M DI DEPAN!",
+                        "prompt": f"[ALERT PROAKTIF] Roadblock polisi terdeteksi {d_int} meter {bearing['relative_dir_id']} di depan! Berikan peringatan kilat 1 kalimat agar menghantam bagian ekor/sisi mobil polisi.",
+                    }
+
+        # Priority 3: Police helicopter arrived during pursuit
+        if selected is None and heli and not self._prev_heli_present and self._can_fire(
+            "heli_arrived", now, event_cd=30.0
+        ):
+            self._record_fire("heli_arrived", now)
+            heat_int = int(max(1, round(snap.heat_level)))
+            if is_en:
+                selected = {
+                    "event": "heli_arrived",
+                    "heat": snap.heat_level,
+                    "hud_banner": "ALERT: POLICE CHOPPER OVERHEAD!",
+                    "prompt": f"[PROACTIVE ALERT] Police helicopter just arrived overhead at Heat {heat_int}! Warn the driver in 1 crisp sentence to dive under tunnels or bridges.",
+                }
+            else:
+                selected = {
+                    "event": "heli_arrived",
+                    "heat": snap.heat_level,
+                    "hud_banner": "AWAS: HELIKOPTER POLISI TIBA!",
+                    "prompt": f"[ALERT PROAKTIF] Helikopter polisi baru saja tiba di atas (Heat {heat_int})! Berikan peringatan kilat 1 kalimat agar cari terowongan atau bawah jembatan.",
+                }
+
+        # Priority 4: Rival overtook player in P1 or P2
+        if (
+            selected is None
+            and in_race
+            and self._prev_in_race
+            and self._prev_player_rank in (1, 2)
+            and player_rank > self._prev_player_rank
+            and self._can_fire("rival_overtake_p1_p2", now, event_cd=12.0)
+        ):
+            lost_pos = self._prev_player_rank
+            rivals = [r for r in snap.racers if not r.is_player]
+            overtaker = next((r for r in rivals if r.rank == lost_pos), None)
+            if overtaker is None and rivals:
+                ahead = [r for r in rivals if r.signed_ahead_m > 0]
+                overtaker = min(ahead, key=lambda r: r.dist_3d) if ahead else min(rivals, key=lambda r: r.dist_3d)
+            r_name = overtaker.name if overtaker else "Rival"
+            r_car = format_car_model(overtaker.car_model) if overtaker else ""
+            gap_m = int(round(abs(overtaker.dist_3d))) if overtaker else 0
+            self._record_fire("rival_overtake_p1_p2", now)
+            if is_en:
+                selected = {
+                    "event": "rival_overtake_p1_p2",
+                    "lost_pos": lost_pos,
+                    "new_rank": player_rank,
+                    "rival_name": r_name,
+                    "hud_banner": f"OVERTAKEN BY {r_name.upper()} (P{lost_pos})!",
+                    "prompt": f"[PROACTIVE ALERT] Rival {r_name} ({r_car}) just overtook the driver to take P{lost_pos} ({gap_m}m ahead, driver now P{player_rank}). Call it out in 1 sharp sentence!",
+                }
+            else:
+                selected = {
+                    "event": "rival_overtake_p1_p2",
+                    "lost_pos": lost_pos,
+                    "new_rank": player_rank,
+                    "rival_name": r_name,
+                    "hud_banner": f"DISALIP {r_name.upper()} DI P{lost_pos}!",
+                    "prompt": f"[ALERT PROAKTIF] Lawan {r_name} ({r_car}) baru saja menyalip dan merebut P{lost_pos} ({gap_m}m di depan, pemain sekarang P{player_rank}). Kabari pemain dalam 1 kalimat singkat tegas!",
+                }
+
+        # Always advance edge-detection baseline
+        self._prev_blown_tires = blown
+        self._prev_damaged_wheels = damaged_wheels
+        self._prev_heli_present = heli
+        self._prev_in_race = in_race
+        self._prev_player_rank = player_rank
+        return selected

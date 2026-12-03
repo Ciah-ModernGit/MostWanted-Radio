@@ -22,6 +22,19 @@ static DWORD g_lastSubMs = 0;
 static uint32_t g_lastSubSeq = 0;
 static DWORD g_lastMusicBannerMs = 0;
 static uint32_t g_lastMusicBannerSeq = 0;
+static DWORD g_lastHackPopupMs = 0;
+static uint32_t g_lastHackSeq = 0;
+static DWORD g_lastOverclockPopupMs = 0;
+static uint32_t g_lastOverclockSeq = 0;
+static DWORD g_lastAmbushPopupMs = 0;
+static uint32_t g_lastAmbushSeq = 0;
+static uint32_t g_lastAmbushHitSeq = 0;
+static float g_prevHackCd = 0.0f;
+static DWORD g_hackReadyFlashMs = 0;
+static float g_prevOverclockCd = 0.0f;
+static DWORD g_overclockReadyFlashMs = 0;
+static float g_prevAmbushCd = 0.0f;
+static DWORD g_ambushReadyFlashMs = 0;
 static bool  g_loggedFirstOverlay = false;
 
 struct OverlayVertex {
@@ -232,7 +245,101 @@ static void DrawOverlayInternal(IDirect3DDevice9* dev) {
         }
     }
 
-    if (!visible && !gpsVisible && !subVisible && !musicBannerVisible) return;
+    bool hackVisible = false;
+    char hackSafe[64] = {};
+    if (g_shm->hack_seq != g_lastHackSeq) {
+        g_lastHackSeq = g_shm->hack_seq;
+        if (g_shm->hack_popup_text[0] != '\0') {
+            g_lastHackPopupMs = now;
+        }
+    }
+    if (g_shm->hack_active != 0 && g_shm->hack_popup_text[0] != '\0') {
+        g_lastHackPopupMs = now;
+    }
+    if ((g_shm->hack_active != 0 || (g_lastHackPopupMs != 0 && (now - g_lastHackPopupMs) < 3600u)) && g_shm->hack_popup_text[0] != '\0') {
+        hackVisible = true;
+        for (int k = 0; k < 63; ++k) {
+            char c = g_shm->hack_popup_text[k];
+            if (!c) break;
+            if (c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
+            hackSafe[k] = c;
+        }
+    }
+
+    bool overclockVisible = false;
+    char overclockSafe[64] = {};
+    if (g_shm->overclock_seq != g_lastOverclockSeq) {
+        g_lastOverclockSeq = g_shm->overclock_seq;
+        if (g_shm->overclock_popup_text[0] != '\0') {
+            g_lastOverclockPopupMs = now;
+        }
+    }
+    if (g_shm->overclock_active != 0 && g_shm->overclock_popup_text[0] != '\0') {
+        g_lastOverclockPopupMs = now;
+    }
+    if ((g_shm->overclock_active != 0 || (g_lastOverclockPopupMs != 0 && (now - g_lastOverclockPopupMs) < 3200u)) && g_shm->overclock_popup_text[0] != '\0') {
+        overclockVisible = true;
+        for (int k = 0; k < 63; ++k) {
+            char c = g_shm->overclock_popup_text[k];
+            if (!c) break;
+            if (c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
+            overclockSafe[k] = c;
+        }
+    }
+
+    float hackCd = g_shm->hack_cooldown_sec;
+    if (g_prevHackCd > 0.05f && hackCd <= 0.05f) {
+        g_hackReadyFlashMs = now;
+    }
+    g_prevHackCd = hackCd;
+    bool hackReadyFlash = (g_hackReadyFlashMs != 0 && (now - g_hackReadyFlashMs) < 1800u && hackCd <= 0.05f);
+
+    float overclockCd = g_shm->overclock_cooldown_sec;
+    if (g_prevOverclockCd > 0.05f && overclockCd <= 0.05f) {
+        g_overclockReadyFlashMs = now;
+    }
+    g_prevOverclockCd = overclockCd;
+    bool overclockReadyFlash = (g_overclockReadyFlashMs != 0 && (now - g_overclockReadyFlashMs) < 1800u && overclockCd <= 0.05f);
+
+    bool hackCdShow = (g_shm->in_game != 0) && (hackCd > 0.05f || hackReadyFlash);
+    bool overclockCdShow = (g_shm->in_game != 0) && (overclockCd > 0.05f || overclockReadyFlash);
+
+    bool ambushVisible = false;
+    char ambushSafe[64] = {};
+    if (g_shm->ambush_seq != g_lastAmbushSeq || g_shm->ambush_hit_seq != g_lastAmbushHitSeq) {
+        g_lastAmbushSeq = g_shm->ambush_seq;
+        g_lastAmbushHitSeq = g_shm->ambush_hit_seq;
+        if (g_shm->ambush_popup_text[0] != '\0') {
+            g_lastAmbushPopupMs = now;
+        }
+    }
+    if (g_shm->ambush_active != 0 && g_shm->ambush_popup_text[0] != '\0') {
+        g_lastAmbushPopupMs = now;
+    }
+    if ((g_shm->ambush_active != 0 || (g_lastAmbushPopupMs != 0 && (now - g_lastAmbushPopupMs) < 3500u)) && g_shm->ambush_popup_text[0] != '\0') {
+        ambushVisible = true;
+        for (int k = 0; k < 63; ++k) {
+            char c = g_shm->ambush_popup_text[k];
+            if (!c) break;
+            if (c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
+            ambushSafe[k] = c;
+        }
+    }
+
+    float ambushCd = g_shm->ambush_cooldown_sec;
+    if (g_prevAmbushCd > 0.05f && ambushCd <= 0.05f) {
+        g_ambushReadyFlashMs = now;
+    }
+    g_prevAmbushCd = ambushCd;
+    bool ambushReadyFlash = (g_ambushReadyFlashMs != 0 && (now - g_ambushReadyFlashMs) < 1800u && ambushCd <= 0.05f);
+    bool ambushCdShow = (g_shm->in_game != 0) && (ambushCd > 0.05f || ambushReadyFlash);
+
+    bool cdDockVisible = hackCdShow || overclockCdShow || ambushCdShow;
+
+    bool slipVisible = (g_shm->in_game != 0 && g_shm->slipstream_active > 0);
+    bool activeFxVisible = (g_shm->in_game != 0) && (g_shm->hack_active != 0 || g_shm->overclock_active != 0 || g_shm->slipstream_active > 0 || g_shm->ambush_active != 0);
+
+    if (!visible && !gpsVisible && !subVisible && !musicBannerVisible && !hackVisible && !overclockVisible && !ambushVisible && !cdDockVisible && !slipVisible && !activeFxVisible) return;
 
     D3DVIEWPORT9 vp = {};
     if (FAILED(dev->GetViewport(&vp)) || vp.Width < 320 || vp.Height < 200) {
@@ -438,6 +545,319 @@ static void DrawOverlayInternal(IDirect3DDevice9* dev) {
         batch.PushQuad(mX, mY, mW, mH, 0xDC12101C);
         batch.PushQuad(mX, mY, mW, 2.0f, mAccent);
         batch.PushText(mX + mPadX, mY + mPadY, mScale, 0xFFE8DCFF, musicLine);
+    }
+
+    if (hackVisible) {
+        char hackHeader[48] = {};
+        if (g_shm->hack_active != 0) {
+            float rem = g_shm->hack_remaining_sec;
+            if (rem < 0.0f) rem = 0.0f;
+            if (langId == MW_LANG_ENGLISH) {
+                sprintf_s(hackHeader, "[ECU HACK ACTIVE - %.1FS]", rem);
+            } else {
+                sprintf_s(hackHeader, "[ECU HACK AKTIF - %.1FS]", rem);
+            }
+        } else {
+            if (langId == MW_LANG_ENGLISH) {
+                strcpy_s(hackHeader, "[ECU HACK COMPLETE]");
+            } else {
+                strcpy_s(hackHeader, "[ECU HACK SELESAI]");
+            }
+        }
+
+        float hHdrScale = scale * 0.72f;
+        float hBodyScale = scale * 0.92f;
+        int hdrW = MeasureTextWidth(hackHeader, hHdrScale);
+        int bodyW = MeasureTextWidth(hackSafe, hBodyScale);
+        int contentW = (hdrW > bodyW) ? hdrW : bodyW;
+        float hPadX = 18.0f * (scale * 0.5f);
+        float hPadY = 9.0f * (scale * 0.5f);
+        float hdrH = 7.0f * hHdrScale;
+        float bodyH = 7.0f * hBodyScale;
+        float hW = hPadX * 2.0f + (float)contentW;
+        float hH = hPadY * 2.0f + hdrH + 6.0f + bodyH + 7.0f;
+        float hX = (float)vp.X + ((float)vp.Width - hW) * 0.5f;
+        float hY = (float)vp.Y + 20.0f;
+        if (visible) hY = pillY + pillH + 10.0f;
+        if (gpsVisible) hY += (scale * 0.9f * 7.0f + 16.0f * (scale * 0.5f) + 10.0f);
+        if (musicBannerVisible) hY += (scale * 0.85f * 7.0f + 14.0f * (scale * 0.5f) + 10.0f);
+
+        DWORD hAccent = 0xFFFF2E4C;
+        DWORD hGlow = 0xFFFF9100;
+        batch.PushQuad(hX - 1.5f, hY - 1.5f, hW + 3.0f, hH + 3.0f, 0xB8000000);
+        batch.PushQuad(hX, hY, hW, hH, 0xE61C0910);
+        batch.PushQuad(hX, hY, hW, 2.5f, hAccent);
+        batch.PushText(hX + (hW - (float)hdrW) * 0.5f, hY + hPadY, hHdrScale, hGlow, hackHeader);
+        batch.PushText(hX + (hW - (float)bodyW) * 0.5f, hY + hPadY + hdrH + 6.0f, hBodyScale, 0xFFFFEBEE, hackSafe);
+
+        float ratio = (g_shm->hack_active != 0) ? (g_shm->hack_remaining_sec / 3.0f) : 0.0f;
+        if (ratio < 0.0f) ratio = 0.0f;
+        if (ratio > 1.0f) ratio = 1.0f;
+        batch.PushQuad(hX + 4.0f, hY + hH - 5.0f, hW - 8.0f, 3.0f, 0x44FFFFFF);
+        if (ratio > 0.01f) {
+            batch.PushQuad(hX + 4.0f, hY + hH - 5.0f, (hW - 8.0f) * ratio, 3.0f, hAccent);
+        }
+    }
+
+    if (overclockVisible) {
+        char ocHeader[48] = {};
+        if (g_shm->overclock_active != 0) {
+            float rem = g_shm->overclock_remaining_sec;
+            if (rem < 0.0f) rem = 0.0f;
+            sprintf_s(ocHeader, "[OVERCLOCK NITRO - %.1FS]", rem);
+        } else {
+            strcpy_s(ocHeader, (langId == MW_LANG_ENGLISH) ? "[OVERCLOCK COMPLETE]" : "[OVERCLOCK SELESAI]");
+        }
+
+        float oHdrScale = scale * 0.72f;
+        float oBodyScale = scale * 0.90f;
+        int hdrW = MeasureTextWidth(ocHeader, oHdrScale);
+        int bodyW = MeasureTextWidth(overclockSafe, oBodyScale);
+        int contentW = (hdrW > bodyW) ? hdrW : bodyW;
+        float oPadX = 18.0f * (scale * 0.5f);
+        float oPadY = 9.0f * (scale * 0.5f);
+        float hdrH = 7.0f * oHdrScale;
+        float bodyH = 7.0f * oBodyScale;
+        float oW = oPadX * 2.0f + (float)contentW;
+        float oH = oPadY * 2.0f + hdrH + 6.0f + bodyH + 7.0f;
+        float oX = (float)vp.X + ((float)vp.Width - oW) * 0.5f;
+        float oY = (float)vp.Y + 20.0f;
+        if (visible) oY = pillY + pillH + 10.0f;
+        if (gpsVisible) oY += (scale * 0.9f * 7.0f + 16.0f * (scale * 0.5f) + 10.0f);
+        if (musicBannerVisible) oY += (scale * 0.85f * 7.0f + 14.0f * (scale * 0.5f) + 10.0f);
+        if (hackVisible) oY += (scale * 0.72f * 7.0f + scale * 0.92f * 7.0f + 18.0f * (scale * 0.5f) + 23.0f);
+
+        DWORD oAccent = 0xFF00E5FF;
+        batch.PushQuad(oX - 1.5f, oY - 1.5f, oW + 3.0f, oH + 3.0f, 0xB8000000);
+        batch.PushQuad(oX, oY, oW, oH, 0xE6071824);
+        batch.PushQuad(oX, oY, oW, 2.5f, oAccent);
+        batch.PushText(oX + (oW - (float)hdrW) * 0.5f, oY + oPadY, oHdrScale, 0xFF80F3FF, ocHeader);
+        batch.PushText(oX + (oW - (float)bodyW) * 0.5f, oY + oPadY + hdrH + 6.0f, oBodyScale, 0xFFE6FAFF, overclockSafe);
+
+        float ratio = (g_shm->overclock_active != 0) ? (g_shm->overclock_remaining_sec / 2.5f) : 0.0f;
+        if (ratio < 0.0f) ratio = 0.0f;
+        if (ratio > 1.0f) ratio = 1.0f;
+        batch.PushQuad(oX + 4.0f, oY + oH - 5.0f, oW - 8.0f, 3.0f, 0x44FFFFFF);
+        if (ratio > 0.01f) {
+            batch.PushQuad(oX + 4.0f, oY + oH - 5.0f, (oW - 8.0f) * ratio, 3.0f, oAccent);
+        }
+    }
+
+    if (ambushVisible) {
+        char amHeader[48] = {};
+        if (g_shm->ambush_active != 0) {
+            float rem = g_shm->ambush_remaining_sec;
+            if (rem < 0.0f) rem = 0.0f;
+            sprintf_s(amHeader, "[CREW AMBUSH - %.1FS]", rem);
+        } else {
+            strcpy_s(amHeader, (langId == MW_LANG_ENGLISH) ? "[CREW AMBUSH - DIRECT HIT!]" : "[CREW AMBUSH - TARGET TERTABRAK!]");
+        }
+
+        float aHdrScale = scale * 0.72f;
+        float aBodyScale = scale * 0.90f;
+        int hdrW = MeasureTextWidth(amHeader, aHdrScale);
+        int bodyW = MeasureTextWidth(ambushSafe, aBodyScale);
+        int contentW = (hdrW > bodyW) ? hdrW : bodyW;
+        float aPadX = 18.0f * (scale * 0.5f);
+        float aPadY = 9.0f * (scale * 0.5f);
+        float hdrH = 7.0f * aHdrScale;
+        float bodyH = 7.0f * aBodyScale;
+        float aW = aPadX * 2.0f + (float)contentW;
+        float aH = aPadY * 2.0f + hdrH + 6.0f + bodyH + 7.0f;
+        float aX = (float)vp.X + ((float)vp.Width - aW) * 0.5f;
+        float aY = (float)vp.Y + 20.0f;
+        if (visible) aY = pillY + pillH + 10.0f;
+        if (gpsVisible) aY += (scale * 0.9f * 7.0f + 16.0f * (scale * 0.5f) + 10.0f);
+        if (musicBannerVisible) aY += (scale * 0.85f * 7.0f + 14.0f * (scale * 0.5f) + 10.0f);
+        if (hackVisible) aY += (scale * 0.72f * 7.0f + scale * 0.92f * 7.0f + 18.0f * (scale * 0.5f) + 23.0f);
+        if (overclockVisible) aY += (scale * 0.72f * 7.0f + scale * 0.90f * 7.0f + 18.0f * (scale * 0.5f) + 23.0f);
+
+        DWORD aAccent = 0xFFD500F9;
+        DWORD aGold = 0xFFFFD740;
+        batch.PushQuad(aX - 1.5f, aY - 1.5f, aW + 3.0f, aH + 3.0f, 0xB8000000);
+        batch.PushQuad(aX, aY, aW, aH, 0xE6180A22);
+        batch.PushQuad(aX, aY, aW, 2.5f, aAccent);
+        batch.PushText(aX + (aW - (float)hdrW) * 0.5f, aY + aPadY, aHdrScale, aGold, amHeader);
+        batch.PushText(aX + (aW - (float)bodyW) * 0.5f, aY + aPadY + hdrH + 6.0f, aBodyScale, 0xFFFCE8FF, ambushSafe);
+
+        float ratio = (g_shm->ambush_active != 0) ? (g_shm->ambush_remaining_sec / 10.0f) : 0.0f;
+        if (ratio < 0.0f) ratio = 0.0f;
+        if (ratio > 1.0f) ratio = 1.0f;
+        batch.PushQuad(aX + 4.0f, aY + aH - 5.0f, aW - 8.0f, 3.0f, 0x44FFFFFF);
+        if (ratio > 0.01f) {
+            batch.PushQuad(aX + 4.0f, aY + aH - 5.0f, (aW - 8.0f) * ratio, 3.0f, aGold);
+        }
+    }
+
+    if (cdDockVisible) {
+        float cdScale = scale * 0.72f;
+        float cdPadX = 12.0f * (scale * 0.5f);
+        float cdPadY = 7.0f * (scale * 0.5f);
+        float cdTextH = 7.0f * cdScale;
+        float cdCardH = cdPadY * 2.0f + cdTextH + 6.0f;
+        float cdX = (float)vp.X + 22.0f;
+        float cdY = (float)vp.Y + 22.0f;
+
+        auto drawCdCard = [&](const char* label, float ratio, DWORD accent, DWORD textCol) {
+            int tw = MeasureTextWidth(label, cdScale);
+            float cw = cdPadX * 2.0f + (float)(tw > 140 ? tw : 140);
+            batch.PushQuad(cdX - 1.0f, cdY - 1.0f, cw + 2.0f, cdCardH + 2.0f, 0x99000000);
+            batch.PushQuad(cdX, cdY, cw, cdCardH, 0xD80C121C);
+            batch.PushQuad(cdX, cdY, cw, 2.0f, accent);
+            batch.PushText(cdX + cdPadX, cdY + cdPadY, cdScale, textCol, label);
+            if (ratio < 0.0f) ratio = 0.0f;
+            if (ratio > 1.0f) ratio = 1.0f;
+            batch.PushQuad(cdX + 4.0f, cdY + cdCardH - 4.0f, cw - 8.0f, 2.5f, 0x38FFFFFF);
+            batch.PushQuad(cdX + 4.0f, cdY + cdCardH - 4.0f, (cw - 8.0f) * ratio, 2.5f, accent);
+            cdY += cdCardH + 8.0f;
+        };
+
+        if (hackCdShow) {
+            char buf[48] = {};
+            if (hackReadyFlash) {
+                strcpy_s(buf, (langId == MW_LANG_ENGLISH) ? "ECU HACK READY!" : "ECU HACK SIAP!");
+                drawCdCard(buf, 1.0f, 0xFF00E676, 0xFFB9F6CA);
+            } else {
+                sprintf_s(buf, "ECU HACK CD: %.1FS", hackCd);
+                drawCdCard(buf, 1.0f - (hackCd / 20.0f), 0xFFFF2E4C, 0xFFFFCDD2);
+            }
+        }
+        if (overclockCdShow) {
+            char buf[48] = {};
+            if (overclockReadyFlash) {
+                strcpy_s(buf, (langId == MW_LANG_ENGLISH) ? "OVERCLOCK READY!" : "OVERCLOCK SIAP!");
+                drawCdCard(buf, 1.0f, 0xFF00E676, 0xFFB9F6CA);
+            } else {
+                sprintf_s(buf, "OVERCLOCK CD: %.1FS", overclockCd);
+                drawCdCard(buf, 1.0f - (overclockCd / 30.0f), 0xFF00E5FF, 0xFFB2EBF2);
+            }
+        }
+        if (ambushCdShow) {
+            char buf[48] = {};
+            if (ambushReadyFlash) {
+                strcpy_s(buf, (langId == MW_LANG_ENGLISH) ? "CREW AMBUSH READY!" : "CREW AMBUSH SIAP!");
+                drawCdCard(buf, 1.0f, 0xFF00E676, 0xFFB9F6CA);
+            } else {
+                sprintf_s(buf, "CREW AMBUSH CD: %.1FS", ambushCd);
+                drawCdCard(buf, 1.0f - (ambushCd / 30.0f), 0xFFD500F9, 0xFFF3C6FF);
+            }
+        }
+    }
+
+    if (slipVisible) {
+        char slipTargetSafe[32] = {};
+        for (int k = 0; k < 24; ++k) {
+            char c = g_shm->slipstream_target[k];
+            if (!c) break;
+            if (c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
+            slipTargetSafe[k] = c;
+        }
+        if (!slipTargetSafe[0]) strcpy_s(slipTargetSafe, "RIVAL");
+
+        char slipText[80] = {};
+        DWORD sAccent = 0xFFFFB300;
+        if (g_shm->slipstream_active == 2) {
+            sAccent = 0xFFFF6D00;
+            strcpy_s(slipText, (langId == MW_LANG_ENGLISH)
+                ? "SLINGSHOT ACTIVE! OVERTAKE NOW!"
+                : "SLINGSHOT AKTIF! SALIP SEKARANG!");
+        } else {
+            int pct = (int)(g_shm->slipstream_charge * 100.0f + 0.5f);
+            if (pct < 0) pct = 0;
+            if (pct > 100) pct = 100;
+            int dm = (int)(g_shm->slipstream_dist_m + 0.5f);
+            sprintf_s(slipText, "SLIPSTREAM: %s (%dM) - %d%%", slipTargetSafe, dm, pct);
+        }
+
+        float sScale = scale * 0.80f;
+        int stw = MeasureTextWidth(slipText, sScale);
+        float sPadX = 16.0f * (scale * 0.5f);
+        float sPadY = 7.0f * (scale * 0.5f);
+        float sW = sPadX * 2.0f + (float)(stw > 220 ? stw : 220);
+        float sH = sPadY * 2.0f + 7.0f * sScale + 7.0f;
+        float sX = (float)vp.X + ((float)vp.Width - sW) * 0.5f;
+        float sY = (float)vp.Y + (float)vp.Height - sH - (subVisible ? 124.0f : 26.0f);
+
+        batch.PushQuad(sX - 1.0f, sY - 1.0f, sW + 2.0f, sH + 2.0f, 0xA0000000);
+        batch.PushQuad(sX, sY, sW, sH, 0xDC161006);
+        batch.PushQuad(sX, sY, sW, 2.0f, sAccent);
+        batch.PushText(sX + (sW - (float)stw) * 0.5f, sY + sPadY, sScale, 0xFFFFECB3, slipText);
+
+        float sr = (g_shm->slipstream_active == 2) ? 1.0f : g_shm->slipstream_charge;
+        if (sr < 0.0f) sr = 0.0f;
+        if (sr > 1.0f) sr = 1.0f;
+        batch.PushQuad(sX + 6.0f, sY + sH - 5.0f, sW - 12.0f, 3.0f, 0x38FFFFFF);
+        batch.PushQuad(sX + 6.0f, sY + sH - 5.0f, (sW - 12.0f) * sr, 3.0f, sAccent);
+    }
+
+    // Active full-screen edge visual effects (non-blocking)
+    if (activeFxVisible) {
+        float vx0 = (float)vp.X;
+        float vy0 = (float)vp.Y;
+        float vw = (float)vp.Width;
+        float vh = (float)vp.Height;
+
+        // 1. Overclock Nitro: electric-cyan turbo speed-streaks along left & right edges
+        if (g_shm->overclock_active != 0) {
+            float t = (float)now * 0.022f;
+            for (int i = 0; i < 10; ++i) {
+                float phase = fmodf(t + (float)i * 0.63f, 1.0f);
+                float yPos = vy0 + (0.12f + 0.76f * ((float)i / 10.0f)) * vh;
+                float len = 36.0f + 78.0f * (0.5f + 0.5f * sinf((float)now * 0.019f + (float)i * 1.3f));
+                float thick = (i % 2 == 0) ? 3.0f : 2.0f;
+                DWORD a = (DWORD)(95.0f + 95.0f * (1.0f - phase));
+                DWORD col = 0x0000E5FF | (a << 24);
+                batch.PushQuad(vx0 + phase * 18.0f, yPos, len, thick, col);
+                batch.PushQuad(vx0 + vw - phase * 18.0f - len, yPos, len, thick, col);
+            }
+            // Top & bottom subtle cyan neon edge glow
+            batch.PushQuad(vx0, vy0, vw, 3.0f, 0x8800E5FF);
+            batch.PushQuad(vx0, vy0 + vh - 3.0f, vw, 3.0f, 0x8800E5FF);
+        }
+
+        // 2. Slipstream / Slingshot: golden-amber aerodynamic wind lines along edges
+        if (g_shm->slipstream_active > 0) {
+            bool isSling = (g_shm->slipstream_active == 2);
+            float intensity = isSling ? 1.0f : (0.35f + 0.65f * g_shm->slipstream_charge);
+            float spd = isSling ? 0.026f : 0.015f;
+            for (int i = 0; i < 8; ++i) {
+                float yPos = vy0 + (0.16f + 0.68f * ((float)i / 8.0f)) * vh;
+                float wave = 0.5f + 0.5f * sinf((float)now * spd + (float)i * 0.95f);
+                float len = (24.0f + 56.0f * wave) * intensity;
+                DWORD a = (DWORD)((isSling ? 185.0f : 120.0f) * intensity);
+                DWORD col = (isSling ? 0x00FF6D00u : 0x00FFB300u) | (a << 24);
+                batch.PushQuad(vx0 + 4.0f, yPos, len, 2.5f, col);
+                batch.PushQuad(vx0 + vw - 4.0f - len, yPos, len, 2.5f, col);
+            }
+        }
+
+        // 3. ECU Hack Active: pulsing crimson cyber corner brackets
+        if (g_shm->hack_active != 0) {
+            float p = 0.55f + 0.45f * sinf((float)now * 0.018f);
+            DWORD ha = (DWORD)(140.0f + 100.0f * p);
+            DWORD hCol = 0x00FF2E4C | (ha << 24);
+            float brk = 36.0f;
+            float th = 3.5f;
+            float m = 10.0f;
+            // Top-left, Top-right, Bottom-left, Bottom-right brackets
+            batch.PushQuad(vx0 + m, vy0 + m, brk, th, hCol);
+            batch.PushQuad(vx0 + m, vy0 + m, th, brk, hCol);
+            batch.PushQuad(vx0 + vw - m - brk, vy0 + m, brk, th, hCol);
+            batch.PushQuad(vx0 + vw - m - th, vy0 + m, th, brk, hCol);
+            batch.PushQuad(vx0 + m, vy0 + vh - m - th, brk, th, hCol);
+            batch.PushQuad(vx0 + m, vy0 + vh - m - brk, th, brk, hCol);
+            batch.PushQuad(vx0 + vw - m - brk, vy0 + vh - m - th, brk, th, hCol);
+            batch.PushQuad(vx0 + vw - m - th, vy0 + vh - m - brk, th, brk, hCol);
+        }
+
+        // 4. Crew Ambush Active: pulsing violet-gold intercept bars on top/bottom edges
+        if (g_shm->ambush_active != 0) {
+            float ap = 0.55f + 0.45f * sinf((float)now * 0.015f);
+            DWORD aa = (DWORD)(110.0f + 90.0f * ap);
+            DWORD aCol = 0x00D500F9 | (aa << 24);
+            batch.PushQuad(vx0, vy0 + 3.0f, vw, 2.5f, aCol);
+            batch.PushQuad(vx0, vy0 + vh - 5.5f, vw, 2.5f, aCol);
+        }
     }
 
     if (subVisible) {

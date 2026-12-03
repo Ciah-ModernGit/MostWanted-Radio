@@ -28,6 +28,9 @@ MW_CMD_SHOW_HUD = 3
 MW_CMD_SET_LANG = 4
 MW_CMD_SET_VOICE_VOL = 5
 MW_CMD_SET_SUBTITLES = 6
+MW_CMD_HACK_VEHICLE = 7
+MW_CMD_OVERCLOCK_NITRO = 8
+MW_CMD_CALL_FRIEND_RAM = 9
 
 MW_MUSIC_CMD_NONE = 0
 MW_MUSIC_CMD_NEXT = 1
@@ -177,17 +180,41 @@ class MWVoiceSharedMemory(ctypes.Structure):
         ("current_track_artist", ctypes.c_char * 64),
         ("track_count", ctypes.c_int32),
         ("tracks", MWTrackEntry * MW_MAX_TRACKS),
-        # Live AI Subtitles & Music Toast Banner (496 bytes, total 5672)
+        # Live AI Subtitles & Music Toast Banner (496 bytes)
         ("subtitles_enabled", ctypes.c_int32),
         ("subtitle_active", ctypes.c_int32),
         ("subtitle_seq", ctypes.c_uint32),
         ("subtitle_text", ctypes.c_char * 384),
         ("music_banner_seq", ctypes.c_uint32),
         ("music_banner_text", ctypes.c_char * 96),
+        # Vehicle ECU Hack Pop-Up & Live Countdown State (80 bytes)
+        ("hack_active", ctypes.c_int32),
+        ("hack_seq", ctypes.c_uint32),
+        ("hack_remaining_sec", ctypes.c_float),
+        ("hack_cooldown_sec", ctypes.c_float),
+        ("hack_popup_text", ctypes.c_char * 64),
+        # Overclock Nitro & Slipstream Draft Assist State (128 bytes, total 5880)
+        ("overclock_active", ctypes.c_int32),
+        ("overclock_seq", ctypes.c_uint32),
+        ("overclock_remaining_sec", ctypes.c_float),
+        ("overclock_cooldown_sec", ctypes.c_float),
+        ("overclock_popup_text", ctypes.c_char * 64),
+        ("slipstream_active", ctypes.c_int32),
+        ("slipstream_slingshot_seq", ctypes.c_uint32),
+        ("slipstream_charge", ctypes.c_float),
+        ("slipstream_dist_m", ctypes.c_float),
+        ("slipstream_target", ctypes.c_char * 32),
+        # Crew Ambush ("Call a Friend to Ram Target") State (84 bytes, total 5964)
+        ("ambush_active", ctypes.c_int32),
+        ("ambush_seq", ctypes.c_uint32),
+        ("ambush_hit_seq", ctypes.c_uint32),
+        ("ambush_remaining_sec", ctypes.c_float),
+        ("ambush_cooldown_sec", ctypes.c_float),
+        ("ambush_popup_text", ctypes.c_char * 64),
     ]
 
 
-EXPECTED_SHM_SIZE = 5672
+EXPECTED_SHM_SIZE = 5964
 assert ctypes.sizeof(MWRacerEntry) == 144
 assert ctypes.sizeof(MWTrackEntry) == 84
 assert ctypes.sizeof(MWCopEntry) == 20
@@ -297,6 +324,27 @@ class TelemetrySnapshot:
     subtitle_text: str = ""
     music_banner_seq: int = 0
     music_banner_text: str = ""
+    hack_active: bool = False
+    hack_seq: int = 0
+    hack_remaining_sec: float = 0.0
+    hack_cooldown_sec: float = 0.0
+    hack_popup_text: str = ""
+    overclock_active: bool = False
+    overclock_seq: int = 0
+    overclock_remaining_sec: float = 0.0
+    overclock_cooldown_sec: float = 0.0
+    overclock_popup_text: str = ""
+    slipstream_active: int = 0
+    slipstream_slingshot_seq: int = 0
+    slipstream_charge: float = 0.0
+    slipstream_dist_m: float = 0.0
+    slipstream_target: str = ""
+    ambush_active: bool = False
+    ambush_seq: int = 0
+    ambush_hit_seq: int = 0
+    ambush_remaining_sec: float = 0.0
+    ambush_cooldown_sec: float = 0.0
+    ambush_popup_text: str = ""
 
 
 class SHMClient:
@@ -494,6 +542,27 @@ class SHMClient:
             subtitle_text=self._decode_cstr(bytes(buf.subtitle_text)),
             music_banner_seq=int(buf.music_banner_seq),
             music_banner_text=self._decode_cstr(bytes(buf.music_banner_text)),
+            hack_active=bool(buf.hack_active),
+            hack_seq=int(buf.hack_seq),
+            hack_remaining_sec=float(buf.hack_remaining_sec),
+            hack_cooldown_sec=float(buf.hack_cooldown_sec),
+            hack_popup_text=self._decode_cstr(bytes(buf.hack_popup_text)),
+            overclock_active=bool(buf.overclock_active),
+            overclock_seq=int(buf.overclock_seq),
+            overclock_remaining_sec=float(buf.overclock_remaining_sec),
+            overclock_cooldown_sec=float(buf.overclock_cooldown_sec),
+            overclock_popup_text=self._decode_cstr(bytes(buf.overclock_popup_text)),
+            slipstream_active=int(buf.slipstream_active),
+            slipstream_slingshot_seq=int(buf.slipstream_slingshot_seq),
+            slipstream_charge=float(buf.slipstream_charge),
+            slipstream_dist_m=float(buf.slipstream_dist_m),
+            slipstream_target=self._decode_cstr(bytes(buf.slipstream_target)),
+            ambush_active=bool(buf.ambush_active),
+            ambush_seq=int(buf.ambush_seq),
+            ambush_hit_seq=int(buf.ambush_hit_seq),
+            ambush_remaining_sec=float(buf.ambush_remaining_sec),
+            ambush_cooldown_sec=float(buf.ambush_cooldown_sec),
+            ambush_popup_text=self._decode_cstr(bytes(buf.ambush_popup_text)),
         )
 
     def update_sidecar_status(self, connected: int, ai_speaking: bool, status_text: str = "") -> bool:
@@ -549,6 +618,28 @@ class SHMClient:
         val = 1 if enabled else 0
         self._struct.subtitles_enabled = val
         return self._send_cmd(MW_CMD_SET_SUBTITLES, lang_target=val)
+
+    def send_hack_vehicle(self, target_kind: int, target_name: str, duration_sec: float = 3.0) -> bool:
+        return self._send_cmd(
+            MW_CMD_HACK_VEHICLE,
+            gps=(float(duration_sec), 0.0, 0.0),
+            hud_msg=target_name[:63],
+            lang_target=int(target_kind),
+        )
+
+    def send_overclock_nitro(self, nos_delta: float = 0.40, duration_sec: float = 2.5) -> bool:
+        return self._send_cmd(
+            MW_CMD_OVERCLOCK_NITRO,
+            gps=(float(nos_delta), float(duration_sec), 0.0),
+        )
+
+    def send_call_friend_ram(self, target_kind: int, target_name: str, duration_sec: float = 10.0) -> bool:
+        return self._send_cmd(
+            MW_CMD_CALL_FRIEND_RAM,
+            gps=(float(duration_sec), 0.0, 0.0),
+            hud_msg=target_name[:63],
+            lang_target=int(target_kind),
+        )
 
     def update_subtitle(self, text: str, active: bool) -> bool:
         if not self.connect():

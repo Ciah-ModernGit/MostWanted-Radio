@@ -349,6 +349,1070 @@ static void ShowNativeHudBanner(void* localPlayer, const char* text) {
     }
 }
 
+struct ActiveVehicleHack {
+    bool  active;
+    void* sim;
+    bool  is_cop;
+    char  target_name[48];
+    DWORD start_ms;
+    DWORD end_ms;
+    DWORD last_step_ms;
+    DWORD cooldown_end_ms;
+    DWORD last_pause_ms;
+    bool  was_paused;
+    float max_horiz_speed;
+};
+
+static ActiveVehicleHack g_hack = {};
+
+static char ToLowerAscii(char c) {
+    return (c >= 'A' && c <= 'Z') ? (char)(c - 'A' + 'a') : c;
+}
+
+static void ToUpperAsciiCopy(char* dst, size_t cap, const char* src) {
+    if (!dst || cap == 0) return;
+    size_t i = 0;
+    for (; src && src[i] && i + 1 < cap; ++i) {
+        char c = src[i];
+        if (c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
+        dst[i] = c;
+    }
+    dst[i] = '\0';
+}
+
+static bool ContainsInsensitive(const char* haystack, const char* needle) {
+    if (!haystack || !needle || !needle[0]) return false;
+    for (size_t i = 0; haystack[i]; ++i) {
+        size_t j = 0;
+        while (needle[j] && haystack[i + j] && ToLowerAscii(haystack[i + j]) == ToLowerAscii(needle[j])) {
+            ++j;
+        }
+        if (needle[j] == '\0') return true;
+    }
+    return false;
+}
+
+static void* GetPlayerSimable(void* localPlayer) {
+    if (!IsReadablePtr(localPlayer)) return nullptr;
+    __try {
+        typedef void* (__thiscall* GetSimableFn)(void*);
+        void* holder = (uint8_t*)localPlayer + 0x2C;
+        void** vt = *(void***)holder;
+        return ((GetSimableFn)vt[0x0C / 4])(holder);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return nullptr;
+    }
+}
+
+static bool IsHackTargetStillAlive(void* targetSim, bool isCop) {
+    if (!IsReadablePtr(targetSim)) return false;
+    __try {
+        if (!isCop) {
+            void* raceStatus = *(void**)0x0091E000;
+            if (!IsReadablePtr(raceStatus)) return false;
+            int rawCount = *(int*)((uint8_t*)raceStatus + 0x1958);
+            if (rawCount <= 0 || rawCount > 16) return false;
+            for (int i = 0; i < rawCount; ++i) {
+                if (GetRacerElement(i + 1) == targetSim) {
+                    return true;
+                }
+            }
+            return false;
+        } else {
+            void** copList = *(void***)0x0092CE9C;
+            int rawCops = *(int*)0x0092CEA4;
+            if (!IsReadablePtr(copList) || rawCops <= 0 || rawCops >= 128) return false;
+            for (int i = 0; i < rawCops; ++i) {
+                void* copVeh = copList[i];
+                if (!IsReadablePtr(copVeh)) continue;
+                void** cvVt = *(void***)copVeh;
+                typedef bool (__thiscall* IsActive_t)(void*);
+                if (!((IsActive_t)cvVt[0x88 / 4])(copVeh)) continue;
+                typedef void* (__thiscall* GetSim_t)(void*);
+                if (((GetSim_t)cvVt[0x04 / 4])(copVeh) == targetSim) {
+                    return true;
+                }
+            }
+            return false;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+static void ApplyEmergencyBrakeFrame(void* targetSim, float dtSec, float& ioMaxHorizSpeed) {
+    if (!IsReadablePtr(targetSim)) return;
+    __try {
+        void* veh = nullptr;
+        if (FindIVehicle(targetSim, &veh) && IsReadablePtr(veh)) {
+            void** vehVt = *(void***)veh;
+            typedef void (__thiscall* ForceStopOn_t)(void*, uint32_t);
+            ((ForceStopOn_t)vehVt[0xA0 / 4])(veh, 0x03u); // FORCESTOP_GAS | FORCESTOP_BRAKE
+        }
+
+        void* comObj = *(void**)((uint8_t*)targetSim + 4);
+        void* inputIf = IsReadablePtr(comObj) ? COM_Find(comObj, (void*)0x00403F90) : nullptr;
+        if (IsReadablePtr(inputIf)) {
+            void** inVt = *(void***)inputIf;
+            typedef void (__thiscall* SetControl_t)(void*, float);
+            ((SetControl_t)inVt[0x18 / 4])(inputIf, 0.0f); // SetControlGas(0)
+            ((SetControl_t)inVt[0x1C / 4])(inputIf, 1.0f); // SetControlBrake(1)
+            ((SetControl_t)inVt[0x24 / 4])(inputIf, 1.0f); // SetControlHandBrake(1)
+        }
+
+        void** simVt = *(void***)targetSim;
+        typedef void* (__thiscall* GetRB_t)(void*);
+        void* rb = ((GetRB_t)simVt[0x54 / 4])(targetSim);
+        if (IsReadablePtr(rb)) {
+            void** rbVt = *(void***)rb;
+            typedef const float* (__thiscall* GetVel_t)(void*);
+            typedef void (__thiscall* SetVel_t)(void*, const float*);
+            const float* curVel = ((GetVel_t)rbVt[0x24 / 4])(rb);
+            if (IsReadablePtr(curVel)) {
+                float vx = curVel[0];
+                float vy = curVel[1];
+                float vz = curVel[2];
+                float horiz = hypotf(vx, vz);
+
+                if (ioMaxHorizSpeed < 0.0f) {
+                    ioMaxHorizSpeed = horiz;
+                }
+                ioMaxHorizSpeed -= 22.0f * dtSec; // ~2.2G realistic hard emergency braking
+                if (ioMaxHorizSpeed < 0.0f) ioMaxHorizSpeed = 0.0f;
+
+                float targetHoriz = (horiz < ioMaxHorizSpeed) ? horiz : ioMaxHorizSpeed;
+                if (targetHoriz < 0.8f) targetHoriz = 0.0f;
+
+                if (horiz > 1e-4f) {
+                    float scale = targetHoriz / horiz;
+                    float nextVel[4] = { vx * scale, vy, vz * scale, 0.0f };
+                    ((SetVel_t)rbVt[0x60 / 4])(rb, nextVel);
+                }
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+static void ReleaseVehicleHack(void* targetSim, bool isCop) {
+    if (!IsHackTargetStillAlive(targetSim, isCop)) return;
+    __try {
+        void* veh = nullptr;
+        if (FindIVehicle(targetSim, &veh) && IsReadablePtr(veh)) {
+            void** vehVt = *(void***)veh;
+            typedef void (__thiscall* ForceStopOff_t)(void*, uint32_t);
+            ((ForceStopOff_t)vehVt[0xA4 / 4])(veh, 0x03u);
+        }
+
+        void* comObj = *(void**)((uint8_t*)targetSim + 4);
+        void* inputIf = IsReadablePtr(comObj) ? COM_Find(comObj, (void*)0x00403F90) : nullptr;
+        if (IsReadablePtr(inputIf)) {
+            void** inVt = *(void***)inputIf;
+            typedef void (__thiscall* SetControl_t)(void*, float);
+            ((SetControl_t)inVt[0x1C / 4])(inputIf, 0.0f);
+            ((SetControl_t)inVt[0x24 / 4])(inputIf, 0.0f);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+static bool ResolveHackTarget(
+    void* playerSim,
+    int32_t targetKind,
+    const char* targetQuery,
+    void** outSim,
+    bool* outIsCop,
+    char* outName,
+    size_t outNameCap
+) {
+    if (outSim) *outSim = nullptr;
+    if (outIsCop) *outIsCop = false;
+    if (outName && outNameCap > 0) outName[0] = '\0';
+
+    float playerPos[3] = { g_shm ? g_shm->pos[0] : 0.0f, g_shm ? g_shm->pos[1] : 0.0f, g_shm ? g_shm->pos[2] : 0.0f };
+    float playerFwd[3] = { g_shm ? g_shm->fwd[0] : 0.0f, g_shm ? g_shm->fwd[1] : 0.0f, g_shm ? g_shm->fwd[2] : 1.0f };
+    bool havePlayerPos = false;
+    if (IsReadablePtr(playerSim)) {
+        __try {
+            typedef const float* (__thiscall* GetPosFn)(void*);
+            typedef void* (__thiscall* GetRB_t)(void*);
+            void** simVt = *(void***)playerSim;
+            const float* pp = ((GetPosFn)simVt[0x60 / 4])(playerSim);
+            if (IsReadablePtr(pp)) {
+                playerPos[0] = pp[0]; playerPos[1] = pp[1]; playerPos[2] = pp[2];
+                havePlayerPos = true;
+            }
+            void* rb = ((GetRB_t)simVt[0x54 / 4])(playerSim);
+            if (IsReadablePtr(rb)) {
+                typedef void (__thiscall* GetFwd_t)(void*, float*);
+                float f4[4] = { 0, 0, 1, 0 };
+                ((GetFwd_t)(*(void***)rb)[0x34 / 4])(rb, f4);
+                playerFwd[0] = f4[0]; playerFwd[1] = f4[1]; playerFwd[2] = f4[2];
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+    }
+
+    auto tryPickCop = [&]() -> bool {
+        __try {
+            void** copList = *(void***)0x0092CE9C;
+            int rawCops = *(int*)0x0092CEA4;
+            uint32_t heliTypeId = *(uint32_t*)0x0092C4F4;
+            if (!IsReadablePtr(copList) || rawCops <= 0 || rawCops >= 128) return false;
+            void* bestSim = nullptr;
+            float bestDist = 1e9f;
+            for (int i = 0; i < rawCops; ++i) {
+                void* copVeh = copList[i];
+                if (!IsReadablePtr(copVeh)) continue;
+                void** cvVt = *(void***)copVeh;
+                typedef bool (__thiscall* IsActive_t)(void*);
+                if (!((IsActive_t)cvVt[0x88 / 4])(copVeh)) continue;
+                typedef uint32_t* (__thiscall* GetVehType_t)(void*);
+                uint32_t* vtIdPtr = ((GetVehType_t)cvVt[0x44 / 4])(copVeh);
+                if (IsReadablePtr(vtIdPtr) && *vtIdPtr == heliTypeId) continue;
+                typedef void* (__thiscall* GetSim_t)(void*);
+                void* cSim = ((GetSim_t)cvVt[0x04 / 4])(copVeh);
+                if (!IsReadablePtr(cSim) || cSim == playerSim) continue;
+                float d = 100.0f;
+                typedef const float* (__thiscall* GetPosFn)(void*);
+                const float* cPos = ((GetPosFn)(*(void***)cSim)[0x60 / 4])(cSim);
+                if (IsReadablePtr(cPos) && havePlayerPos) {
+                    float dx = cPos[0] - playerPos[0];
+                    float dy = cPos[1] - playerPos[1];
+                    float dz = cPos[2] - playerPos[2];
+                    d = sqrtf(dx * dx + dy * dy + dz * dz);
+                }
+                if (d < bestDist) {
+                    bestDist = d;
+                    bestSim = cSim;
+                }
+            }
+            if (bestSim) {
+                if (outSim) *outSim = bestSim;
+                if (outIsCop) *outIsCop = true;
+                if (outName && outNameCap > 0) {
+                    strcpy_s(outName, outNameCap, (g_cfg.language_id == MW_LANG_ENGLISH) ? "POLICE" : "POLISI");
+                }
+                return true;
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+        return false;
+    };
+
+    if (targetKind == -2) {
+        return tryPickCop();
+    }
+
+    __try {
+        void* raceStatus = *(void**)0x0091E000;
+        if (IsReadablePtr(raceStatus)) {
+            int rawCount = *(int*)((uint8_t*)raceStatus + 0x1958);
+            if (rawCount > 0 && rawCount <= 16) {
+                void* rankSim = nullptr;
+                char rankName[48] = {};
+                void* nameSim = nullptr;
+                char matchName[48] = {};
+                void* aheadSim = nullptr;
+                char aheadName[48] = {};
+                float bestAheadDist = 1e9f;
+                void* closeSim = nullptr;
+                char closeName[48] = {};
+                float bestCloseDist = 1e9f;
+
+                for (int i = 0; i < rawCount; ++i) {
+                    uint8_t* rInfo = (uint8_t*)raceStatus + 0x18 + i * 0x194;
+                    int rank = *(int*)(rInfo + 0x10);
+                    void* rSim = GetRacerElement(i + 1);
+                    if (!IsReadablePtr(rSim) || rSim == playerSim) continue;
+
+                    char rName[48] = {};
+                    const char* namePtr = *(const char**)(rInfo + 0x08);
+                    SafeCopyCStr(rName, sizeof(rName), namePtr);
+                    if (rName[0] == '\0') {
+                        sprintf_s(rName, "Rival #%d", rank > 0 ? rank : (i + 1));
+                    }
+
+                    char modelName[32] = {};
+                    void* veh = nullptr;
+                    if (FindIVehicle(rSim, &veh) && IsReadablePtr(veh)) {
+                        typedef const char* (__thiscall* GetVehName_t)(void*);
+                        SafeCopyCStr(modelName, sizeof(modelName), ((GetVehName_t)(*(void***)veh)[0x4C / 4])(veh));
+                    }
+
+                    float dist3 = 9999.0f;
+                    float signedAhead = 0.0f;
+                    const float* rPos = ((const float* (__thiscall*)(void*))(*(void***)rSim)[0x60 / 4])(rSim);
+                    if (IsReadablePtr(rPos)) {
+                        float dx = rPos[0] - playerPos[0];
+                        float dy = rPos[1] - playerPos[1];
+                        float dz = rPos[2] - playerPos[2];
+                        dist3 = sqrtf(dx * dx + dy * dy + dz * dz);
+                        signedAhead = dx * playerFwd[0] + dy * playerFwd[1] + dz * playerFwd[2];
+                    }
+
+                    if (targetKind > 0 && rank == targetKind && !rankSim) {
+                        rankSim = rSim;
+                        strcpy_s(rankName, rName);
+                    }
+                    if (targetKind == 0 && targetQuery && targetQuery[0] && !nameSim) {
+                        if (ContainsInsensitive(rName, targetQuery) || ContainsInsensitive(modelName, targetQuery)) {
+                            nameSim = rSim;
+                            strcpy_s(matchName, rName);
+                        }
+                    }
+                    if (signedAhead > 0.0f && dist3 < bestAheadDist) {
+                        bestAheadDist = dist3;
+                        aheadSim = rSim;
+                        strcpy_s(aheadName, rName);
+                    }
+                    if (dist3 < bestCloseDist) {
+                        bestCloseDist = dist3;
+                        closeSim = rSim;
+                        strcpy_s(closeName, rName);
+                    }
+                }
+
+                void* picked = nullptr;
+                const char* pickedName = nullptr;
+                if (targetKind > 0 && rankSim) {
+                    picked = rankSim; pickedName = rankName;
+                } else if (targetKind == 0 && nameSim) {
+                    picked = nameSim; pickedName = matchName;
+                } else if (aheadSim) {
+                    picked = aheadSim; pickedName = aheadName;
+                } else if (closeSim) {
+                    picked = closeSim; pickedName = closeName;
+                }
+
+                if (picked) {
+                    if (outSim) *outSim = picked;
+                    if (outIsCop) *outIsCop = false;
+                    if (outName && outNameCap > 0) strcpy_s(outName, outNameCap, pickedName);
+                    return true;
+                }
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+
+    return tryPickCop();
+}
+
+static void UpdateActiveVehicleHack(DWORD now) {
+    if (!g_shm) return;
+
+    bool paused = IsGamePaused();
+    if (paused) {
+        if (!g_hack.was_paused) {
+            g_hack.was_paused = true;
+            g_hack.last_pause_ms = now;
+        }
+        return;
+    } else if (g_hack.was_paused) {
+        DWORD pausedDur = now - g_hack.last_pause_ms;
+        if (g_hack.active) {
+            g_hack.end_ms += pausedDur;
+            g_hack.last_step_ms += pausedDur;
+        }
+        if (g_hack.cooldown_end_ms > g_hack.last_pause_ms) {
+            g_hack.cooldown_end_ms += pausedDur;
+        }
+        g_hack.was_paused = false;
+    }
+
+    if (g_hack.active) {
+        if (!IsHackTargetStillAlive(g_hack.sim, g_hack.is_cop) || now >= g_hack.end_ms) {
+            ReleaseVehicleHack(g_hack.sim, g_hack.is_cop);
+            g_hack.active = false;
+            g_hack.sim = nullptr;
+            g_shm->hack_active = 0;
+            g_shm->hack_remaining_sec = 0.0f;
+            LogMsg("MainThread: ECU hack released for [%s]", g_hack.target_name);
+        } else {
+            float dt = (now > g_hack.last_step_ms) ? (float)(now - g_hack.last_step_ms) * 0.001f : 0.016f;
+            if (dt > 0.05f) dt = 0.05f;
+            g_hack.last_step_ms = now;
+            ApplyEmergencyBrakeFrame(g_hack.sim, dt, g_hack.max_horiz_speed);
+            g_shm->hack_active = 1;
+            g_shm->hack_remaining_sec = (float)(g_hack.end_ms - now) * 0.001f;
+        }
+    } else {
+        g_shm->hack_active = 0;
+        g_shm->hack_remaining_sec = 0.0f;
+    }
+
+    if (g_hack.cooldown_end_ms > now) {
+        g_shm->hack_cooldown_sec = (float)(g_hack.cooldown_end_ms - now) * 0.001f;
+    } else {
+        g_shm->hack_cooldown_sec = 0.0f;
+    }
+}
+
+struct ActiveOverclock {
+    bool  active;
+    DWORD end_ms;
+    DWORD last_step_ms;
+    DWORD cooldown_end_ms;
+    DWORD last_pause_ms;
+    bool  was_paused;
+    float cap_speed_mps;
+};
+
+struct SlipstreamState {
+    float charge;
+    int32_t mode; // 0=off, 1=drafting, 2=slingshot
+    DWORD last_step_ms;
+    DWORD slingshot_end_ms;
+    DWORD slingshot_cooldown_end_ms;
+    DWORD last_pause_ms;
+    bool  was_paused;
+    float slingshot_cap_mps;
+    char  target_name[32];
+    float target_dist_m;
+};
+
+static ActiveOverclock g_overclock = {};
+static SlipstreamState g_slip = {};
+
+static float ApplyForwardSpeedDelta(void* sim, float addMps, float capMps) {
+    if (!IsReadablePtr(sim)) return 0.0f;
+    __try {
+        void** simVt = *(void***)sim;
+        typedef void* (__thiscall* GetRB_t)(void*);
+        void* rb = ((GetRB_t)simVt[0x54 / 4])(sim);
+        if (!IsReadablePtr(rb)) return 0.0f;
+
+        void** rbVt = *(void***)rb;
+        typedef const float* (__thiscall* GetVel_t)(void*);
+        typedef void (__thiscall* SetVel_t)(void*, const float*);
+        typedef void (__thiscall* GetFwd_t)(void*, float*);
+
+        const float* curVel = ((GetVel_t)rbVt[0x24 / 4])(rb);
+        if (!IsReadablePtr(curVel)) return 0.0f;
+
+        float fwd[4] = { 0, 0, 1, 0 };
+        ((GetFwd_t)rbVt[0x34 / 4])(rb, fwd);
+        float flen = hypotf(fwd[0], fwd[2]);
+        if (flen < 1e-4f) return 0.0f;
+        float fx = fwd[0] / flen;
+        float fz = fwd[2] / flen;
+
+        float vx = curVel[0];
+        float vy = curVel[1];
+        float vz = curVel[2];
+        float forwardProj = vx * fx + vz * fz;
+        float horiz = hypotf(vx, vz);
+
+        // Only assist when driving forward above 50 km/h (avoid reversing/crash glitches)
+        if (addMps > 0.0f && forwardProj > 13.8f && horiz < capMps) {
+            float targetHoriz = horiz + addMps;
+            if (targetHoriz > capMps) targetHoriz = capMps;
+            float delta = targetHoriz - horiz;
+            if (delta > 0.0f) {
+                float nextVel[4] = { vx + fx * delta, vy, vz + fz * delta, 0.0f };
+                ((SetVel_t)rbVt[0x60 / 4])(rb, nextVel);
+                return targetHoriz;
+            }
+        }
+        return horiz;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0.0f;
+    }
+}
+
+static bool TryChargePlayerNOS(void* sim, float delta) {
+    if (!IsReadablePtr(sim)) return false;
+    __try {
+        void* engine = nullptr;
+        if (FindIEngine(sim, &engine) && IsReadablePtr(engine)) {
+            typedef bool (__thiscall* HasNos_t)(void*);
+            typedef void (__thiscall* ChargeNos_t)(void*, float);
+            void** engVt = *(void***)engine;
+            if (((HasNos_t)engVt[0x2C / 4])(engine)) {
+                ((ChargeNos_t)engVt[0x30 / 4])(engine, delta);
+                return true;
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    return false;
+}
+
+static void UpdateActiveOverclock(void* localPlayer, DWORD now) {
+    if (!g_shm) return;
+    bool paused = IsGamePaused();
+    if (paused) {
+        if (!g_overclock.was_paused) {
+            g_overclock.was_paused = true;
+            g_overclock.last_pause_ms = now;
+        }
+        return;
+    } else if (g_overclock.was_paused) {
+        DWORD pausedDur = now - g_overclock.last_pause_ms;
+        if (g_overclock.active) {
+            g_overclock.end_ms += pausedDur;
+            g_overclock.last_step_ms += pausedDur;
+        }
+        if (g_overclock.cooldown_end_ms > g_overclock.last_pause_ms) {
+            g_overclock.cooldown_end_ms += pausedDur;
+        }
+        g_overclock.was_paused = false;
+    }
+
+    if (g_overclock.active) {
+        void* playerSim = GetPlayerSimable(localPlayer);
+        if (!IsReadablePtr(playerSim) || now >= g_overclock.end_ms) {
+            g_overclock.active = false;
+            g_shm->overclock_active = 0;
+            g_shm->overclock_remaining_sec = 0.0f;
+            LogMsg("MainThread: Overclock Nitro overboost ended");
+        } else {
+            float dt = (now > g_overclock.last_step_ms) ? (float)(now - g_overclock.last_step_ms) * 0.001f : 0.016f;
+            if (dt > 0.05f) dt = 0.05f;
+            g_overclock.last_step_ms = now;
+            ApplyForwardSpeedDelta(playerSim, 5.5f * dt, g_overclock.cap_speed_mps);
+            g_shm->overclock_active = 1;
+            g_shm->overclock_remaining_sec = (float)(g_overclock.end_ms - now) * 0.001f;
+        }
+    } else {
+        g_shm->overclock_active = 0;
+        g_shm->overclock_remaining_sec = 0.0f;
+    }
+
+    if (g_overclock.cooldown_end_ms > now) {
+        g_shm->overclock_cooldown_sec = (float)(g_overclock.cooldown_end_ms - now) * 0.001f;
+    } else {
+        g_shm->overclock_cooldown_sec = 0.0f;
+    }
+}
+
+static void UpdateSlipstreamAssist(void* localPlayer, DWORD now) {
+    if (!g_shm) return;
+    bool paused = IsGamePaused();
+    if (paused) {
+        if (!g_slip.was_paused) {
+            g_slip.was_paused = true;
+            g_slip.last_pause_ms = now;
+        }
+        return;
+    } else if (g_slip.was_paused) {
+        DWORD pausedDur = now - g_slip.last_pause_ms;
+        g_slip.last_step_ms += pausedDur;
+        if (g_slip.mode == 2) g_slip.slingshot_end_ms += pausedDur;
+        if (g_slip.slingshot_cooldown_end_ms > g_slip.last_pause_ms) {
+            g_slip.slingshot_cooldown_end_ms += pausedDur;
+        }
+        g_slip.was_paused = false;
+    }
+
+    float dt = (g_slip.last_step_ms > 0 && now > g_slip.last_step_ms) ? (float)(now - g_slip.last_step_ms) * 0.001f : 0.016f;
+    if (dt > 0.05f) dt = 0.05f;
+    g_slip.last_step_ms = now;
+
+    void* playerSim = GetPlayerSimable(localPlayer);
+    if (!IsReadablePtr(playerSim) || g_shm->in_race == 0 || g_shm->in_game == 0) {
+        g_slip.charge = 0.0f;
+        g_slip.mode = 0;
+        g_slip.target_name[0] = '\0';
+        g_slip.target_dist_m = 0.0f;
+        g_shm->slipstream_active = 0;
+        g_shm->slipstream_charge = 0.0f;
+        g_shm->slipstream_dist_m = 0.0f;
+        g_shm->slipstream_target[0] = '\0';
+        return;
+    }
+
+    float playerPos[3] = { 0, 0, 0 };
+    float fx = 0.0f, fz = 1.0f;
+    float speedMps = 0.0f;
+    __try {
+        void** simVt = *(void***)playerSim;
+        const float* pPos = ((const float* (__thiscall*)(void*))simVt[0x60 / 4])(playerSim);
+        if (IsReadablePtr(pPos)) {
+            playerPos[0] = pPos[0]; playerPos[1] = pPos[1]; playerPos[2] = pPos[2];
+        }
+        void* rb = ((void* (__thiscall*)(void*))simVt[0x54 / 4])(playerSim);
+        if (IsReadablePtr(rb)) {
+            float fwd[4] = { 0, 0, 1, 0 };
+            ((void (__thiscall*)(void*, float*))(*(void***)rb)[0x34 / 4])(rb, fwd);
+            float flen = hypotf(fwd[0], fwd[2]);
+            if (flen > 1e-4f) {
+                fx = fwd[0] / flen;
+                fz = fwd[2] / flen;
+            }
+            speedMps = ((float (__thiscall*)(void*))(*(void***)rb)[0x2C / 4])(rb);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+
+    // Active 1.8s Slingshot Surge after 100% draft charge
+    if (g_slip.mode == 2) {
+        if (now < g_slip.slingshot_end_ms) {
+            ApplyForwardSpeedDelta(playerSim, 4.2f * dt, g_slip.slingshot_cap_mps);
+            g_shm->slipstream_active = 2;
+            g_shm->slipstream_charge = 1.0f;
+            return;
+        }
+        g_slip.mode = 0;
+        g_slip.charge = 0.0f;
+    }
+
+    bool draftingNow = false;
+    char bestName[32] = {};
+    float bestAhead = 999.0f;
+
+    if (speedMps >= 30.5f) { // requires >= 110 km/h
+        __try {
+            void* raceStatus = *(void**)0x0091E000;
+            if (IsReadablePtr(raceStatus)) {
+                int rawCount = *(int*)((uint8_t*)raceStatus + 0x1958);
+                if (rawCount > 0 && rawCount <= 16) {
+                    for (int i = 0; i < rawCount; ++i) {
+                        void* rSim = GetRacerElement(i + 1);
+                        if (!IsReadablePtr(rSim) || rSim == playerSim) continue;
+                        if (GetSimableSpeedKmh(rSim) < 90.0f) continue;
+
+                        const float* rPos = ((const float* (__thiscall*)(void*))(*(void***)rSim)[0x60 / 4])(rSim);
+                        if (!IsReadablePtr(rPos)) continue;
+                        float dx = rPos[0] - playerPos[0];
+                        float dz = rPos[2] - playerPos[2];
+                        float ahead = dx * fx + dz * fz;
+                        float lat = fabsf(dx * (-fz) + dz * fx);
+
+                        // Skill window: 5m..36m ahead and tightly aligned within 3.6m lane width
+                        if (ahead >= 5.0f && ahead <= 36.0f && lat <= 3.6f && ahead < bestAhead) {
+                            bestAhead = ahead;
+                            draftingNow = true;
+                            uint8_t* rInfo = (uint8_t*)raceStatus + 0x18 + i * 0x194;
+                            SafeCopyCStr(bestName, sizeof(bestName), *(const char**)(rInfo + 0x08));
+                            if (bestName[0] == '\0') strcpy_s(bestName, "Rival");
+                        }
+                    }
+                }
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+    }
+
+    if (draftingNow) {
+        g_slip.charge += dt / 2.2f; // 2.2s alignment to reach full Slingshot
+        if (g_slip.charge > 1.0f) g_slip.charge = 1.0f;
+        g_slip.mode = 1;
+        strcpy_s(g_slip.target_name, bestName);
+        g_slip.target_dist_m = bestAhead;
+
+        // Subtle realistic aerodynamic pull during drafting
+        ApplyForwardSpeedDelta(playerSim, 1.6f * g_slip.charge * dt, 97.2f); // <= 350 km/h
+
+        if (g_slip.charge >= 1.0f && now >= g_slip.slingshot_cooldown_end_ms) {
+            g_slip.mode = 2;
+            g_slip.slingshot_end_ms = now + 1800u;
+            g_slip.slingshot_cooldown_end_ms = now + 8000u;
+            g_slip.slingshot_cap_mps = speedMps + 8.3f;
+            if (g_slip.slingshot_cap_mps > 102.7f) g_slip.slingshot_cap_mps = 102.7f; // max +30 km/h delta, cap 370 km/h
+            TryChargePlayerNOS(playerSim, 0.08f); // +8% NOS skill bonus
+            g_shm->slipstream_slingshot_seq++;
+            ShowNativeHudBanner(localPlayer,
+                (g_cfg.language_id == MW_LANG_ENGLISH) ? "SLINGSHOT ACTIVE! OVERTAKE NOW!" : "SLINGSHOT AKTIF! SALIP SEKARANG!");
+            LogMsg("MainThread: Slipstream Slingshot triggered behind [%s] (%.1fm)", bestName, bestAhead);
+        }
+    } else {
+        g_slip.charge -= 0.75f * dt;
+        if (g_slip.charge <= 0.0f) {
+            g_slip.charge = 0.0f;
+            g_slip.mode = 0;
+            g_slip.target_name[0] = '\0';
+            g_slip.target_dist_m = 0.0f;
+        }
+    }
+
+    g_shm->slipstream_active = g_slip.mode;
+    g_shm->slipstream_charge = g_slip.charge;
+    g_shm->slipstream_dist_m = g_slip.target_dist_m;
+    memcpy(g_shm->slipstream_target, g_slip.target_name, sizeof(g_shm->slipstream_target));
+}
+
+struct ActiveFriendAmbush {
+    bool  active;
+    void* friend_sim;
+    void* target_sim;
+    bool  target_is_cop;
+    char  friend_label[24];
+    char  target_name[48];
+    DWORD start_ms;
+    DWORD end_ms;
+    DWORD last_step_ms;
+    DWORD cooldown_end_ms;
+    DWORD last_pause_ms;
+    bool  was_paused;
+};
+
+static ActiveFriendAmbush g_ambush = {};
+
+static bool IsTrafficSimStillAlive(void* targetSim) {
+    if (!IsReadablePtr(targetSim)) return false;
+    __try {
+        void** trafficList = *(void***)0x0092CEFC;
+        int rawTraffic = *(int*)0x0092CF04;
+        if (!IsReadablePtr(trafficList) || rawTraffic <= 0 || rawTraffic >= 128) return false;
+        for (int i = 0; i < rawTraffic; ++i) {
+            void* veh = trafficList[i];
+            if (!IsReadablePtr(veh)) continue;
+            void** vVt = *(void***)veh;
+            typedef bool (__thiscall* IsActive_t)(void*);
+            if (!((IsActive_t)vVt[0x88 / 4])(veh)) continue;
+            typedef void* (__thiscall* GetSim_t)(void*);
+            if (((GetSim_t)vVt[0x04 / 4])(veh) == targetSim) {
+                return true;
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    return false;
+}
+
+static void FormatTrafficCarLabel(const char* rawModel, char* out, size_t cap) {
+    if (!out || cap == 0) return;
+    if (!rawModel || !rawModel[0]) {
+        strcpy_s(out, cap, "STREET CAR");
+        return;
+    }
+    if (ContainsInsensitive(rawModel, "suv")) strcpy_s(out, cap, "SUV");
+    else if (ContainsInsensitive(rawModel, "mini")) strcpy_s(out, cap, "MINIVAN");
+    else if (ContainsInsensitive(rawModel, "news")) strcpy_s(out, cap, "NEWS VAN");
+    else if (ContainsInsensitive(rawModel, "van")) strcpy_s(out, cap, "VAN");
+    else if (ContainsInsensitive(rawModel, "semi") || ContainsInsensitive(rawModel, "truck") || ContainsInsensitive(rawModel, "dump") || ContainsInsensitive(rawModel, "cem")) strcpy_s(out, cap, "TRUK");
+    else if (ContainsInsensitive(rawModel, "pizza")) strcpy_s(out, cap, "PIZZA CAR");
+    else if (ContainsInsensitive(rawModel, "pickup") || ContainsInsensitive(rawModel, "4x4")) strcpy_s(out, cap, "PICKUP");
+    else if (ContainsInsensitive(rawModel, "taxi")) strcpy_s(out, cap, "TAXI");
+    else if (ContainsInsensitive(rawModel, "coupe") || ContainsInsensitive(rawModel, "sport")) strcpy_s(out, cap, "COUPE");
+    else if (ContainsInsensitive(rawModel, "4d") || ContainsInsensitive(rawModel, "sedan")) strcpy_s(out, cap, "SEDAN");
+    else strcpy_s(out, cap, "STREET CAR");
+}
+
+static void SetRigidBodyYaw(void* rb, float dirX, float dirZ) {
+    float len = hypotf(dirX, dirZ);
+    if (len < 1e-4f || !IsReadablePtr(rb)) return;
+    float fx = dirX / len;
+    float fz = dirZ / len;
+    float mat[16] = {
+         fz,  0.0f, -fx,  0.0f, // Row 0: Right = Cross(Up, Fwd)
+        0.0f, 1.0f, 0.0f, 0.0f, // Row 1: Up
+         fx,  0.0f,  fz,  0.0f, // Row 2: Forward
+        0.0f, 0.0f, 0.0f, 1.0f,
+    };
+    void** rbVt = *(void***)rb;
+    typedef void (__thiscall* SetOrient_t)(void*, const float*);
+    ((SetOrient_t)rbVt[0x70 / 4])(rb, mat);
+}
+
+static bool PickRandomTrafficFriend(
+    void* playerSim,
+    void* targetSim,
+    const float* playerPos,
+    void** outFriendSim,
+    char* outLabel,
+    size_t outLabelCap
+) {
+    if (outFriendSim) *outFriendSim = nullptr;
+    if (outLabel && outLabelCap > 0) outLabel[0] = '\0';
+
+    struct Cand { void* sim; char label[24]; };
+    Cand farCands[64] = {};
+    int farCount = 0;
+    Cand anyCands[64] = {};
+    int anyCount = 0;
+
+    __try {
+        void** trafficList = *(void***)0x0092CEFC;
+        int rawTraffic = *(int*)0x0092CF04;
+        if (!IsReadablePtr(trafficList) || rawTraffic <= 0 || rawTraffic >= 128) return false;
+        for (int i = 0; i < rawTraffic; ++i) {
+            void* veh = trafficList[i];
+            if (!IsReadablePtr(veh)) continue;
+            void** vVt = *(void***)veh;
+            typedef bool (__thiscall* IsActive_t)(void*);
+            if (!((IsActive_t)vVt[0x88 / 4])(veh)) continue;
+
+            typedef void* (__thiscall* GetSim_t)(void*);
+            void* tSim = ((GetSim_t)vVt[0x04 / 4])(veh);
+            if (!IsReadablePtr(tSim) || tSim == playerSim || tSim == targetSim) continue;
+            if (g_hack.active && tSim == g_hack.sim) continue;
+
+            typedef const char* (__thiscall* GetVehName_t)(void*);
+            char rawModel[32] = {};
+            SafeCopyCStr(rawModel, sizeof(rawModel), ((GetVehName_t)vVt[0x4C / 4])(veh));
+            char lbl[24] = {};
+            FormatTrafficCarLabel(rawModel, lbl, sizeof(lbl));
+
+            float distToPlayer = 100.0f;
+            const float* tPos = ((const float* (__thiscall*)(void*))(*(void***)tSim)[0x60 / 4])(tSim);
+            if (IsReadablePtr(tPos) && playerPos) {
+                float dx = tPos[0] - playerPos[0];
+                float dz = tPos[2] - playerPos[2];
+                distToPlayer = hypotf(dx, dz);
+            }
+
+            if (anyCount < 64) {
+                anyCands[anyCount].sim = tSim;
+                strcpy_s(anyCands[anyCount].label, lbl);
+                anyCount++;
+            }
+            if (distToPlayer > 35.0f && farCount < 64) {
+                farCands[farCount].sim = tSim;
+                strcpy_s(farCands[farCount].label, lbl);
+                farCount++;
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+
+    Cand* pool = (farCount > 0) ? farCands : anyCands;
+    int poolCount = (farCount > 0) ? farCount : anyCount;
+    if (poolCount <= 0) return false;
+
+    DWORD seed = GetTickCount();
+    int pick = (int)((seed ^ (seed >> 4) ^ (DWORD)(poolCount * 7)) % (DWORD)poolCount);
+    if (outFriendSim) *outFriendSim = pool[pick].sim;
+    if (outLabel && outLabelCap > 0) strcpy_s(outLabel, outLabelCap, pool[pick].label);
+    return true;
+}
+
+static void PositionFriendForAmbush(void* friendSim, void* targetSim, const float* playerPos) {
+    if (!IsReadablePtr(friendSim) || !IsReadablePtr(targetSim)) return;
+    __try {
+        void** tVt = *(void***)targetSim;
+        const float* tPos = ((const float* (__thiscall*)(void*))tVt[0x60 / 4])(targetSim);
+        void* tRb = ((void* (__thiscall*)(void*))tVt[0x54 / 4])(targetSim);
+        if (!IsReadablePtr(tPos) || !IsReadablePtr(tRb)) return;
+
+        float tFwd[4] = { 0, 0, 1, 0 };
+        ((void (__thiscall*)(void*, float*))(*(void***)tRb)[0x34 / 4])(tRb, tFwd);
+        float flen = hypotf(tFwd[0], tFwd[2]);
+        float fx = (flen > 1e-4f) ? (tFwd[0] / flen) : 0.0f;
+        float fz = (flen > 1e-4f) ? (tFwd[2] / flen) : 1.0f;
+        float rx = fz;
+        float rz = -fx;
+
+        float sideSign = (GetTickCount() & 1u) ? 1.0f : -1.0f;
+        float aheadDist = 44.0f;
+        float spawnPos[4] = {
+            tPos[0] + fx * aheadDist + rx * (6.5f * sideSign),
+            tPos[1] + 0.35f,
+            tPos[2] + fz * aheadDist + rz * (6.5f * sideSign),
+            1.0f
+        };
+
+        if (playerPos) {
+            float pd = hypotf(spawnPos[0] - playerPos[0], spawnPos[2] - playerPos[2]);
+            if (pd < 22.0f) {
+                spawnPos[0] += fx * 24.0f;
+                spawnPos[2] += fz * 24.0f;
+            }
+        }
+
+        float tSpeed = ((float (__thiscall*)(void*))(*(void***)tRb)[0x2C / 4])(tRb);
+        float lead = (tSpeed * 0.45f < 20.0f) ? (tSpeed * 0.45f) : 20.0f;
+        float aimX = tPos[0] + fx * lead;
+        float aimZ = tPos[2] + fz * lead;
+        float dx = aimX - spawnPos[0];
+        float dz = aimZ - spawnPos[2];
+        float dlen = hypotf(dx, dz);
+        float dxu = (dlen > 1e-4f) ? (dx / dlen) : -fx;
+        float dzu = (dlen > 1e-4f) ? (dz / dlen) : -fz;
+
+        void** fVt = *(void***)friendSim;
+        void* fRb = ((void* (__thiscall*)(void*))fVt[0x54 / 4])(friendSim);
+        if (!IsReadablePtr(fRb)) return;
+        void** rbVt = *(void***)fRb;
+        typedef void (__thiscall* SetVec_t)(void*, const float*);
+
+        ((SetVec_t)rbVt[0x5C / 4])(fRb, spawnPos); // SetPosition
+        SetRigidBodyYaw(fRb, dxu, dzu);
+        float zeroAng[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+        ((SetVec_t)rbVt[0x64 / 4])(fRb, zeroAng); // SetAngularVelocity
+        float initVel[4] = { dxu * 32.0f, 0.0f, dzu * 32.0f, 0.0f };
+        ((SetVec_t)rbVt[0x60 / 4])(fRb, initVel); // SetLinearVelocity (~115 km/h entry)
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+static void ReleaseFriendControls(void* friendSim) {
+    if (!IsTrafficSimStillAlive(friendSim)) return;
+    __try {
+        void* comObj = *(void**)((uint8_t*)friendSim + 4);
+        void* inputIf = IsReadablePtr(comObj) ? COM_Find(comObj, (void*)0x00403F90) : nullptr;
+        if (IsReadablePtr(inputIf)) {
+            void** inVt = *(void***)inputIf;
+            typedef void (__thiscall* SetControl_t)(void*, float);
+            ((SetControl_t)inVt[0x18 / 4])(inputIf, 0.0f);
+            ((SetControl_t)inVt[0x1C / 4])(inputIf, 0.0f);
+            ((SetControl_t)inVt[0x24 / 4])(inputIf, 0.0f);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+static float VecDist3(const float* a, const float* b) {
+    float dx = a[0] - b[0];
+    float dy = a[1] - b[1];
+    float dz = a[2] - b[2];
+    return sqrtf(dx * dx + dy * dy + dz * dz);
+}
+
+static void UpdateActiveAmbush(void* localPlayer, DWORD now) {
+    if (!g_shm) return;
+    bool paused = IsGamePaused();
+    if (paused) {
+        if (!g_ambush.was_paused) {
+            g_ambush.was_paused = true;
+            g_ambush.last_pause_ms = now;
+        }
+        return;
+    } else if (g_ambush.was_paused) {
+        DWORD pausedDur = now - g_ambush.last_pause_ms;
+        if (g_ambush.active) {
+            g_ambush.start_ms += pausedDur;
+            g_ambush.end_ms += pausedDur;
+            g_ambush.last_step_ms += pausedDur;
+        }
+        if (g_ambush.cooldown_end_ms > g_ambush.last_pause_ms) {
+            g_ambush.cooldown_end_ms += pausedDur;
+        }
+        g_ambush.was_paused = false;
+    }
+
+    if (g_ambush.active) {
+        if (!IsTrafficSimStillAlive(g_ambush.friend_sim) || !IsHackTargetStillAlive(g_ambush.target_sim, g_ambush.target_is_cop)) {
+            ReleaseFriendControls(g_ambush.friend_sim);
+            g_ambush.active = false;
+            g_ambush.friend_sim = nullptr;
+            g_ambush.target_sim = nullptr;
+            g_shm->ambush_active = 0;
+            g_shm->ambush_remaining_sec = 0.0f;
+            LogMsg("MainThread: Crew Ambush ended (vehicle despawned)");
+        } else if (now >= g_ambush.end_ms) {
+            ReleaseFriendControls(g_ambush.friend_sim);
+            g_ambush.active = false;
+            g_ambush.friend_sim = nullptr;
+            g_ambush.target_sim = nullptr;
+            g_shm->ambush_active = 0;
+            g_shm->ambush_remaining_sec = 0.0f;
+            LogMsg("MainThread: Crew Ambush timed out naturally (10s) -> traffic AI resumed");
+        } else {
+            float dt = (now > g_ambush.last_step_ms) ? (float)(now - g_ambush.last_step_ms) * 0.001f : 0.016f;
+            if (dt > 0.05f) dt = 0.05f;
+            g_ambush.last_step_ms = now;
+
+            bool ramHit = false;
+            __try {
+                void** fVt = *(void***)g_ambush.friend_sim;
+                void** tVt = *(void***)g_ambush.target_sim;
+                const float* fPos = ((const float* (__thiscall*)(void*))fVt[0x60 / 4])(g_ambush.friend_sim);
+                const float* tPos = ((const float* (__thiscall*)(void*))tVt[0x60 / 4])(g_ambush.target_sim);
+                void* fRb = ((void* (__thiscall*)(void*))fVt[0x54 / 4])(g_ambush.friend_sim);
+                void* tRb = ((void* (__thiscall*)(void*))tVt[0x54 / 4])(g_ambush.target_sim);
+
+                if (IsReadablePtr(fPos) && IsReadablePtr(tPos) && IsReadablePtr(fRb) && IsReadablePtr(tRb)) {
+                    float d3 = VecDist3(fPos, tPos);
+                    void** fRbVt = *(void***)fRb;
+                    void** tRbVt = *(void***)tRb;
+                    typedef const float* (__thiscall* GetVel_t)(void*);
+                    typedef void (__thiscall* SetVec_t)(void*, const float*);
+                    const float* fVel = ((GetVel_t)fRbVt[0x24 / 4])(fRb);
+                    const float* tVel = ((GetVel_t)tRbVt[0x24 / 4])(tRb);
+
+                    if (d3 <= 4.8f && (now - g_ambush.start_ms) >= 200u) {
+                        // Impact! Apply realistic spin/shunt + speed loss onto target
+                        if (IsReadablePtr(tVel) && IsReadablePtr(fVel)) {
+                            float fHoriz = hypotf(fVel[0], fVel[2]);
+                            float pushX = (fHoriz > 1e-3f) ? (fVel[0] / fHoriz) * 7.5f : 0.0f;
+                            float pushZ = (fHoriz > 1e-3f) ? (fVel[2] / fHoriz) * 7.5f : 0.0f;
+                            float tHoriz = hypotf(tVel[0], tVel[2]);
+                            float slowed = (tHoriz > 14.0f) ? (tHoriz - 14.0f) : 5.0f;
+                            if (tHoriz < 5.0f) slowed = tHoriz;
+                            float sc = (tHoriz > 1e-3f) ? (slowed / tHoriz) : 0.0f;
+                            float hitVel[4] = { tVel[0] * sc + pushX, tVel[1], tVel[2] * sc + pushZ, 0.0f };
+                            ((SetVec_t)tRbVt[0x60 / 4])(tRb, hitVel);
+                        }
+                        ramHit = true;
+                    } else if (IsReadablePtr(tVel) && IsReadablePtr(fVel)) {
+                        // Intercept steering & smooth velocity blend toward predicted target path
+                        float leadT = d3 / 55.0f;
+                        if (leadT > 0.65f) leadT = 0.65f;
+                        float aimX = tPos[0] + tVel[0] * leadT;
+                        float aimZ = tPos[2] + tVel[2] * leadT;
+                        float dx = aimX - fPos[0];
+                        float dz = aimZ - fPos[2];
+                        float dlen = hypotf(dx, dz);
+                        if (dlen > 1e-3f) {
+                            float ux = dx / dlen;
+                            float uz = dz / dlen;
+                            float tSpd = hypotf(tVel[0], tVel[2]);
+                            float chaseSpd = tSpd + 18.0f;
+                            if (chaseSpd < 38.0f) chaseSpd = 38.0f;
+                            if (chaseSpd > 62.0f) chaseSpd = 62.0f;
+
+                            float blend = 1.0f - expf(-6.0f * dt);
+                            float newVx = fVel[0] + (ux * chaseSpd - fVel[0]) * blend;
+                            float newVz = fVel[2] + (uz * chaseSpd - fVel[2]) * blend;
+                            float nextVel[4] = { newVx, fVel[1], newVz, 0.0f };
+                            ((SetVec_t)fRbVt[0x60 / 4])(fRb, nextVel);
+                            SetRigidBodyYaw(fRb, newVx, newVz);
+                        }
+
+                        void* comObj = *(void**)((uint8_t*)g_ambush.friend_sim + 4);
+                        void* inputIf = IsReadablePtr(comObj) ? COM_Find(comObj, (void*)0x00403F90) : nullptr;
+                        if (IsReadablePtr(inputIf)) {
+                            void** inVt = *(void***)inputIf;
+                            typedef void (__thiscall* SetControl_t)(void*, float);
+                            ((SetControl_t)inVt[0x18 / 4])(inputIf, 1.0f);
+                            ((SetControl_t)inVt[0x1C / 4])(inputIf, 0.0f);
+                            ((SetControl_t)inVt[0x24 / 4])(inputIf, 0.0f);
+                        }
+                    }
+                }
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+            }
+
+            if (ramHit) {
+                ReleaseFriendControls(g_ambush.friend_sim);
+                char upperFriend[24] = {};
+                char upperTarget[48] = {};
+                ToUpperAsciiCopy(upperFriend, sizeof(upperFriend), g_ambush.friend_label);
+                ToUpperAsciiCopy(upperTarget, sizeof(upperTarget), g_ambush.target_name);
+                if (g_cfg.language_id == MW_LANG_ENGLISH) {
+                    sprintf_s(g_shm->ambush_popup_text, "FRIEND (%s) RAMMED %s!", upperFriend, upperTarget);
+                } else {
+                    sprintf_s(g_shm->ambush_popup_text, "TEMAN (%s) MENABRAK %s!", upperFriend, upperTarget);
+                }
+                g_ambush.active = false;
+                g_ambush.friend_sim = nullptr;
+                g_ambush.target_sim = nullptr;
+                g_shm->ambush_active = 0;
+                g_shm->ambush_remaining_sec = 0.0f;
+                MemoryBarrier();
+                g_shm->ambush_hit_seq++;
+                ShowNativeHudBanner(localPlayer, g_shm->ambush_popup_text);
+                LogMsg("MainThread: Crew Ambush IMPACT -> [%s] rammed [%s]!", g_ambush.friend_label, g_ambush.target_name);
+            } else {
+                g_shm->ambush_active = 1;
+                g_shm->ambush_remaining_sec = (float)(g_ambush.end_ms - now) * 0.001f;
+            }
+        }
+    } else {
+        g_shm->ambush_active = 0;
+        g_shm->ambush_remaining_sec = 0.0f;
+    }
+
+    if (g_ambush.cooldown_end_ms > now) {
+        g_shm->ambush_cooldown_sec = (float)(g_ambush.cooldown_end_ms - now) * 0.001f;
+    } else {
+        g_shm->ambush_cooldown_sec = 0.0f;
+    }
+}
+
 static void ProcessMainThreadCommands(void* localPlayer) {
     if (!g_shm) return;
     uint32_t seq = g_shm->cmd_seq;
@@ -418,17 +1482,163 @@ static void ProcessMainThreadCommands(void* localPlayer) {
         ShowNativeHudBanner(localPlayer,
             g_cfg.subtitles_enabled ? "AI SUBTITLES: ON" : "AI SUBTITLES: OFF");
         LogMsg("MainThread: AI Subtitles -> %s", g_cfg.subtitles_enabled ? "ON" : "OFF");
+    } else if (cmd == MW_CMD_HACK_VEHICLE) {
+        DWORD now = GetTickCount();
+        if (now < g_hack.cooldown_end_ms) {
+            LogMsg("MainThread: ECU hack ignored (cooldown %.1fs left)", (float)(g_hack.cooldown_end_ms - now) * 0.001f);
+        } else {
+            char targetQuery[64] = {};
+            memcpy(targetQuery, g_shm->hud_msg, sizeof(targetQuery) - 1);
+            targetQuery[sizeof(targetQuery) - 1] = '\0';
+
+            float durSec = g_shm->gps_target[0];
+            if (!(durSec >= 1.0f && durSec <= 6.0f)) durSec = 3.0f;
+
+            void* playerSim = GetPlayerSimable(localPlayer);
+            void* targetSim = nullptr;
+            bool isCop = false;
+            char resolvedName[48] = {};
+            if (ResolveHackTarget(playerSim, g_shm->lang_target, targetQuery, &targetSim, &isCop, resolvedName, sizeof(resolvedName))) {
+                if (g_hack.active && g_hack.sim) {
+                    ReleaseVehicleHack(g_hack.sim, g_hack.is_cop);
+                }
+
+                g_hack.active = true;
+                g_hack.sim = targetSim;
+                g_hack.is_cop = isCop;
+                strcpy_s(g_hack.target_name, resolvedName);
+                g_hack.start_ms = now;
+                g_hack.end_ms = now + (DWORD)(durSec * 1000.0f);
+                g_hack.last_step_ms = now;
+                g_hack.cooldown_end_ms = now + 20000u;
+                g_hack.was_paused = false;
+                g_hack.max_horiz_speed = -1.0f;
+
+                char upperTarget[48] = {};
+                ToUpperAsciiCopy(upperTarget, sizeof(upperTarget), resolvedName);
+                if (g_cfg.language_id == MW_LANG_ENGLISH) {
+                    sprintf_s(g_shm->hack_popup_text, "%s VEHICLE DISABLED FOR %d SECONDS!", upperTarget, (int)(durSec + 0.5f));
+                } else {
+                    sprintf_s(g_shm->hack_popup_text, "KENDARAAN %s DIBERHENTIKAN %d DETIK!", upperTarget, (int)(durSec + 0.5f));
+                }
+                g_shm->hack_active = 1;
+                g_shm->hack_remaining_sec = durSec;
+                g_shm->hack_cooldown_sec = 20.0f;
+                MemoryBarrier();
+                g_shm->hack_seq++;
+
+                ApplyEmergencyBrakeFrame(targetSim, 0.016f, g_hack.max_horiz_speed);
+                ShowNativeHudBanner(localPlayer, g_shm->hack_popup_text);
+                LogMsg("MainThread: ECU Hack engaged on [%s] (isCop=%d) for %.1fs (CD=20s)", resolvedName, isCop ? 1 : 0, durSec);
+            } else {
+                LogMsg("MainThread: ECU Hack target not found (kind=%d, query='%s')", g_shm->lang_target, targetQuery);
+            }
+        }
+    } else if (cmd == MW_CMD_OVERCLOCK_NITRO) {
+        DWORD now = GetTickCount();
+        if (now < g_overclock.cooldown_end_ms) {
+            LogMsg("MainThread: Overclock Nitro ignored (cooldown %.1fs left)", (float)(g_overclock.cooldown_end_ms - now) * 0.001f);
+        } else {
+            void* playerSim = GetPlayerSimable(localPlayer);
+            float curSpeedMps = g_shm->speed_kmh / 3.6f;
+            float nosDelta = g_shm->gps_target[0];
+            float durSec = g_shm->gps_target[1];
+            if (!(nosDelta >= 0.05f && nosDelta <= 0.60f)) nosDelta = 0.40f;
+            if (!(durSec >= 1.0f && durSec <= 5.0f)) durSec = 2.5f;
+
+            if (curSpeedMps >= (60.0f / 3.6f) && TryChargePlayerNOS(playerSim, nosDelta)) {
+                float capMps = curSpeedMps + 9.72f; // max +35 km/h above entry speed
+                if (capMps > 105.5f) capMps = 105.5f; // hard cap 380 km/h
+                g_overclock.active = true;
+                g_overclock.end_ms = now + (DWORD)(durSec * 1000.0f);
+                g_overclock.last_step_ms = now;
+                g_overclock.cooldown_end_ms = now + 30000u;
+                g_overclock.was_paused = false;
+                g_overclock.cap_speed_mps = capMps;
+
+                if (g_cfg.language_id == MW_LANG_ENGLISH) {
+                    strcpy_s(g_shm->overclock_popup_text, "+40% NITRO PURGE & TURBO OVERBOOST!");
+                } else {
+                    strcpy_s(g_shm->overclock_popup_text, "PURGE NITRO +40% & OVERBOOST TURBO!");
+                }
+                g_shm->overclock_active = 1;
+                g_shm->overclock_remaining_sec = durSec;
+                g_shm->overclock_cooldown_sec = 30.0f;
+                MemoryBarrier();
+                g_shm->overclock_seq++;
+
+                ApplyForwardSpeedDelta(playerSim, 0.6f, capMps);
+                ShowNativeHudBanner(localPlayer, g_shm->overclock_popup_text);
+                LogMsg("MainThread: Overclock Nitro engaged (+%.0f%% NOS, %.1fs boost, CD=30s)", nosDelta * 100.0f, durSec);
+            } else {
+                LogMsg("MainThread: Overclock Nitro rejected (speed=%.1f km/h or no NOS)", g_shm->speed_kmh);
+            }
+        }
+    } else if (cmd == MW_CMD_CALL_FRIEND_RAM) {
+        DWORD now = GetTickCount();
+        if (now < g_ambush.cooldown_end_ms) {
+            LogMsg("MainThread: Crew Ambush ignored (cooldown %.1fs left)", (float)(g_ambush.cooldown_end_ms - now) * 0.001f);
+        } else {
+            char targetQuery[64] = {};
+            memcpy(targetQuery, g_shm->hud_msg, sizeof(targetQuery) - 1);
+            targetQuery[sizeof(targetQuery) - 1] = '\0';
+
+            float durSec = g_shm->gps_target[0];
+            if (!(durSec >= 3.0f && durSec <= 15.0f)) durSec = 10.0f;
+
+            void* playerSim = GetPlayerSimable(localPlayer);
+            void* targetSim = nullptr;
+            bool isCop = false;
+            char resolvedTarget[48] = {};
+            if (ResolveHackTarget(playerSim, g_shm->lang_target, targetQuery, &targetSim, &isCop, resolvedTarget, sizeof(resolvedTarget))) {
+                void* friendSim = nullptr;
+                char friendLbl[24] = {};
+                if (PickRandomTrafficFriend(playerSim, targetSim, g_shm->pos, &friendSim, friendLbl, sizeof(friendLbl))) {
+                    if (g_ambush.active && g_ambush.friend_sim) {
+                        ReleaseFriendControls(g_ambush.friend_sim);
+                    }
+                    PositionFriendForAmbush(friendSim, targetSim, g_shm->pos);
+
+                    g_ambush.active = true;
+                    g_ambush.friend_sim = friendSim;
+                    g_ambush.target_sim = targetSim;
+                    g_ambush.target_is_cop = isCop;
+                    strcpy_s(g_ambush.friend_label, friendLbl);
+                    strcpy_s(g_ambush.target_name, resolvedTarget);
+                    g_ambush.start_ms = now;
+                    g_ambush.end_ms = now + (DWORD)(durSec * 1000.0f);
+                    g_ambush.last_step_ms = now;
+                    g_ambush.cooldown_end_ms = now + 30000u;
+                    g_ambush.was_paused = false;
+
+                    char upperFriend[24] = {};
+                    char upperTarget[48] = {};
+                    ToUpperAsciiCopy(upperFriend, sizeof(upperFriend), friendLbl);
+                    ToUpperAsciiCopy(upperTarget, sizeof(upperTarget), resolvedTarget);
+                    if (g_cfg.language_id == MW_LANG_ENGLISH) {
+                        sprintf_s(g_shm->ambush_popup_text, "FRIEND (%s) INTERCEPTING %s!", upperFriend, upperTarget);
+                    } else {
+                        sprintf_s(g_shm->ambush_popup_text, "TEMAN (%s) MELUNCUR TABRAK %s!", upperFriend, upperTarget);
+                    }
+                    g_shm->ambush_active = 1;
+                    g_shm->ambush_remaining_sec = durSec;
+                    g_shm->ambush_cooldown_sec = 30.0f;
+                    MemoryBarrier();
+                    g_shm->ambush_seq++;
+
+                    ShowNativeHudBanner(localPlayer, g_shm->ambush_popup_text);
+                    LogMsg("MainThread: Crew Ambush dispatched [%s] -> [%s] for %.1fs (CD=30s)", friendLbl, resolvedTarget, durSec);
+                } else {
+                    LogMsg("MainThread: Crew Ambush aborted (no active traffic vehicles loaded nearby)");
+                }
+            } else {
+                LogMsg("MainThread: Crew Ambush target not found (kind=%d, query='%s')", g_shm->lang_target, targetQuery);
+            }
+        }
     }
 
     MemoryBarrier();
     g_shm->cmd_ack_seq = seq;
-}
-
-static float VecDist3(const float* a, const float* b) {
-    float dx = a[0] - b[0];
-    float dy = a[1] - b[1];
-    float dz = a[2] - b[2];
-    return sqrtf(dx * dx + dy * dy + dz * dz);
 }
 
 static void CollectTelemetry(void* localPlayer, DWORD nowMs) {
@@ -869,6 +2079,10 @@ static void __fastcall Hook_LocalPlayerUpdateHUD(void* self, void* /*edx*/) {
     ProcessMainThreadCommands(self);
 
     DWORD now = GetTickCount();
+    UpdateActiveVehicleHack(now);
+    UpdateActiveOverclock(self, now);
+    UpdateSlipstreamAssist(self, now);
+    UpdateActiveAmbush(self, now);
     if (now - g_lastTelemetryMs >= 50) { // 20 Hz
         g_lastTelemetryMs = now;
         CollectTelemetry(self, now);

@@ -8,6 +8,9 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from shm_client import (
     EXPECTED_SHM_SIZE,
+    MW_CMD_CALL_FRIEND_RAM,
+    MW_CMD_HACK_VEHICLE,
+    MW_CMD_OVERCLOCK_NITRO,
     MW_CMD_SET_SUBTITLES,
     MW_CMD_SET_VOICE_VOL,
     MW_LANG_ENGLISH,
@@ -29,17 +32,35 @@ from shm_client import (
     CopSnap,
     RoadblockSnap,
 )
-from audio_io import RadioAudioIO, synthesize_radio_squelch
+from audio_io import (
+    RadioAudioIO,
+    synthesize_ambush_hit_sfx,
+    synthesize_hack_sfx,
+    synthesize_overclock_sfx,
+    synthesize_phone_call_sfx,
+    synthesize_radio_squelch,
+    synthesize_radio_squelch_tail,
+    synthesize_slipstream_sfx,
+)
 from music_player import YouTubeMusicPlayer
 from tactics import (
+    ProactiveAlertMonitor,
     analyze_nitro,
     analyze_player_finances,
     analyze_pursuit_and_escape,
     analyze_race,
     analyze_vehicles_and_tires,
     match_music_track,
+    resolve_hack_target,
 )
-from gemini_sidecar import build_live_config, build_system_instruction, build_tools, resolve_client_options, sanitize_subtitle
+from gemini_sidecar import (
+    GeminiVoiceSidecar,
+    build_live_config,
+    build_system_instruction,
+    build_tools,
+    resolve_client_options,
+    sanitize_subtitle,
+)
 
 
 def make_sample_snapshot(lang=MW_LANG_INDONESIA) -> TelemetrySnapshot:
@@ -127,8 +148,8 @@ def make_sample_snapshot(lang=MW_LANG_INDONESIA) -> TelemetrySnapshot:
 
 class TestSidecar(unittest.TestCase):
     def test_shm_abi_sizes(self):
-        self.assertEqual(EXPECTED_SHM_SIZE, 5672)
-        self.assertEqual(ctypes.sizeof(MWVoiceSharedMemory), 5672)
+        self.assertEqual(EXPECTED_SHM_SIZE, 5964)
+        self.assertEqual(ctypes.sizeof(MWVoiceSharedMemory), 5964)
         self.assertEqual(ctypes.sizeof(MWRacerEntry), 144)
         self.assertEqual(ctypes.sizeof(MWTrackEntry), 84)
         self.assertEqual(ctypes.sizeof(MWCopEntry), 20)
@@ -141,6 +162,25 @@ class TestSidecar(unittest.TestCase):
             raw = MWVoiceSharedMemory.from_address(addr)
             raw.magic = MW_VOICE_MAGIC
             raw.version = MW_VOICE_VERSION
+            raw.in_game = 1
+            raw.in_race = 1
+            raw.player_rank = 2
+            raw.racer_count = 3
+            raw.racers[0].rank = 1
+            raw.racers[0].is_player = 0
+            raw.racers[0].name = b"Razor"
+            raw.racers[0].car_model = b"bmwm3gtre46"
+            raw.racers[0].dist_3d = 85.0
+            raw.racers[0].signed_ahead_m = 85.0
+            raw.racers[1].rank = 2
+            raw.racers[1].is_player = 1
+            raw.racers[1].name = b"Player"
+            raw.racers[2].rank = 3
+            raw.racers[2].is_player = 0
+            raw.racers[2].name = b"Bull"
+            raw.racers[2].car_model = b"slr"
+            raw.racers[2].dist_3d = 60.0
+            raw.racers[2].signed_ahead_m = -60.0
             raw.telemetry_seq = 2
             raw.voice_enabled = 1
             raw.language_id = MW_LANG_INDONESIA
@@ -422,22 +462,369 @@ class TestSidecar(unittest.TestCase):
         import numpy as np
 
         pcm = synthesize_radio_squelch()
-        self.assertEqual(len(pcm), int(24000 * 0.140) * 2)
-        samples = np.frombuffer(pcm, dtype="<i2")
-        self.assertGreater(int(np.max(np.abs(samples))), 100)
+        self.assertEqual(len(pcm), int(24000 * 0.190) * 2)
+        samples = np.frombuffer(pcm, dtype="<i2").astype(np.float32)
+        burst_samples = samples[:3840]
+        gap_samples = samples[3840:]
+        rms = float(np.sqrt(np.mean(burst_samples * burst_samples)))
+        self.assertGreaterEqual(rms, 1200.0)
+        self.assertLessEqual(rms, 4800.0)
+        self.assertEqual(int(np.max(np.abs(gap_samples))), 0)
+
+        tail_pcm = synthesize_radio_squelch_tail()
+        self.assertEqual(len(tail_pcm), int(24000 * 0.075) * 2)
+        tail_samples = np.frombuffer(tail_pcm, dtype="<i2").astype(np.float32)
+        self.assertGreaterEqual(float(np.sqrt(np.mean(tail_samples[:1300] ** 2))), 600.0)
 
         io_on = RadioAudioIO(radio_filter=True, volume=1.0)
         io_on.play_radio_squelch()
         self.assertTrue(io_on.is_playing())
         self.assertGreater(len(io_on._out_buf), 0)
+        io_on.clear_playback()
+        io_on.play_radio_squelch_end()
+        self.assertTrue(io_on.is_playing())
 
         io_muted = RadioAudioIO(radio_filter=True, volume=0.0)
         io_muted.play_radio_squelch()
+        io_muted.play_radio_squelch_end()
         self.assertFalse(io_muted.is_playing())
 
         io_nofilter = RadioAudioIO(radio_filter=False, volume=1.0)
         io_nofilter.play_radio_squelch()
+        io_nofilter.play_radio_squelch_end()
         self.assertFalse(io_nofilter.is_playing())
+
+    def test_vehicle_hack_targeting_and_cooldown(self):
+        import mmap
+        import numpy as np
+
+        snap = make_sample_snapshot()
+
+        # 1. Target resolution checks (name, rank, direction, police)
+        r_name = resolve_hack_target(snap, "Razor")
+        self.assertTrue(r_name["ok"])
+        self.assertEqual(r_name["target_kind"], 0)
+        self.assertEqual(r_name["target_name"], "Razor")
+
+        r_p1 = resolve_hack_target(snap, "P1")
+        self.assertTrue(r_p1["ok"])
+        self.assertEqual(r_p1["target_kind"], 1)
+        self.assertEqual(r_p1["target_name"], "Razor")
+
+        r_behind = resolve_hack_target(snap, "kendaraan belakang")
+        self.assertTrue(r_behind["ok"])
+        self.assertEqual(r_behind["target_name"], "Bull")
+
+        r_cop = resolve_hack_target(snap, "polisi terdekat")
+        self.assertTrue(r_cop["ok"])
+        self.assertTrue(r_cop["is_cop"])
+        self.assertEqual(r_cop["target_kind"], -2)
+
+        # 2. EMP SFX synthesis
+        emp_pcm = synthesize_hack_sfx()
+        self.assertEqual(len(emp_pcm), int(24000 * 0.190) * 2)
+        self.assertGreater(int(np.max(np.abs(np.frombuffer(emp_pcm, dtype="<i2")))), 100)
+
+        # 3. Sidecar tool declaration + 10s cooldown + SHM round-trip
+        tool_names = [d.name for d in build_tools()[0].function_declarations]
+        self.assertIn("hack_enemy_vehicle", tool_names)
+
+        shm_name = "Local\\NFSMW_Test_Hack_Unit"
+        mm = mmap.mmap(-1, EXPECTED_SHM_SIZE, tagname=shm_name)
+        try:
+            addr = ctypes.addressof(ctypes.c_char.from_buffer(mm))
+            raw = MWVoiceSharedMemory.from_address(addr)
+            raw.magic = MW_VOICE_MAGIC
+            raw.version = MW_VOICE_VERSION
+            raw.in_game = 1
+            raw.in_race = 1
+            raw.player_rank = 2
+            raw.racer_count = 3
+            raw.racers[0].rank = 1
+            raw.racers[0].is_player = 0
+            raw.racers[0].name = b"Razor"
+            raw.racers[0].car_model = b"bmwm3gtre46"
+            raw.racers[0].dist_3d = 85.0
+            raw.racers[0].signed_ahead_m = 85.0
+            raw.racers[1].rank = 2
+            raw.racers[1].is_player = 1
+            raw.racers[1].name = b"Player"
+            raw.racers[2].rank = 3
+            raw.racers[2].is_player = 0
+            raw.racers[2].name = b"Bull"
+            raw.racers[2].car_model = b"slr"
+            raw.racers[2].dist_3d = 60.0
+            raw.racers[2].signed_ahead_m = -60.0
+
+            sc = object.__new__(GeminiVoiceSidecar)
+            sc.shm = SHMClient(name=shm_name)
+            sc.audio = RadioAudioIO(radio_filter=True, volume=1.0)
+            sc._last_snap = snap
+            sc._hack_cooldown_until = 0.0
+            sc._overclock_cooldown_until = 0.0
+            sc._current_lang = MW_LANG_INDONESIA
+            sc._subtitles_enabled = True
+            sc._subtitle_parts = []
+
+            # First execution succeeds and sends MW_CMD_HACK_VEHICLE
+            res1 = sc._execute_tool("hack_enemy_vehicle", {"target": "Razor"})
+            self.assertTrue(res1["ok"])
+            self.assertEqual(res1["target_name"], "Razor")
+            self.assertEqual(res1["duration_sec"], 3)
+            self.assertEqual(res1["cooldown_sec"], 20)
+            self.assertIn("RAZOR", res1["popup_text"])
+            self.assertEqual(raw.cmd_type, MW_CMD_HACK_VEHICLE)
+            self.assertEqual(raw.hud_msg, b"Razor")
+            self.assertAlmostEqual(raw.gps_target[0], 3.0, places=1)
+            self.assertTrue(sc.audio.is_playing())
+
+            # Immediate second attempt is blocked by 20s cooldown
+            res2 = sc._execute_tool("hack_enemy_vehicle", {"target": "Bull"})
+            self.assertFalse(res2["ok"])
+            self.assertTrue(res2.get("on_cooldown"))
+            self.assertGreater(res2.get("cooldown_remaining_sec", 0.0), 18.0)
+
+            # Once cooldown expires, hack succeeds again
+            sc._hack_cooldown_until = 0.0
+            res3 = sc._execute_tool("hack_enemy_vehicle", {"target": "Bull"})
+            self.assertTrue(res3["ok"])
+            self.assertEqual(res3["target_name"], "Bull")
+            self.assertEqual(raw.hud_msg, b"Bull")
+
+            sc.shm.close()
+        finally:
+            mm.close()
+
+    def test_overclock_nitro_and_slipstream(self):
+        import numpy as np
+
+        tool_names = [d.name for d in build_tools()[0].function_declarations]
+        self.assertIn("overclock_nitro", tool_names)
+
+        # SFX verification
+        oc_pcm = synthesize_overclock_sfx()
+        self.assertEqual(len(oc_pcm), int(24000 * 0.240) * 2)
+        self.assertGreater(int(np.max(np.abs(np.frombuffer(oc_pcm, dtype="<i2")))), 100)
+
+        slip_pcm = synthesize_slipstream_sfx()
+        self.assertEqual(len(slip_pcm), int(24000 * 0.180) * 2)
+        self.assertGreater(int(np.max(np.abs(np.frombuffer(slip_pcm, dtype="<i2")))), 100)
+
+        # Slipstream telemetry in analyze_race
+        snap = make_sample_snapshot()
+        snap.slipstream_active = 1
+        snap.slipstream_charge = 0.72
+        snap.slipstream_dist_m = 18.4
+        snap.slipstream_target = "Razor"
+        race_info = analyze_race(snap)
+        self.assertTrue(race_info["slipstream"]["active"])
+        self.assertEqual(race_info["slipstream"]["mode"], "drafting")
+        self.assertEqual(race_info["slipstream"]["target"], "Razor")
+        self.assertEqual(race_info["slipstream"]["charge_pct"], 72)
+
+        shm_name = "Local\\NFSMW_Test_Overclock_Unit"
+        mm = mmap.mmap(-1, EXPECTED_SHM_SIZE, tagname=shm_name)
+        try:
+            addr = ctypes.addressof(ctypes.c_char.from_buffer(mm))
+            raw = MWVoiceSharedMemory.from_address(addr)
+            raw.magic = MW_VOICE_MAGIC
+            raw.version = MW_VOICE_VERSION
+            raw.in_game = 1
+            raw.has_nos = 1
+            raw.speed_kmh = 40.0
+
+            sc = object.__new__(GeminiVoiceSidecar)
+            sc.shm = SHMClient(name=shm_name)
+            sc.audio = RadioAudioIO(radio_filter=True, volume=1.0)
+            sc._last_snap = None
+            sc._hack_cooldown_until = 0.0
+            sc._overclock_cooldown_until = 0.0
+            sc._current_lang = MW_LANG_INDONESIA
+            sc._subtitles_enabled = True
+            sc._subtitle_parts = []
+
+            # Speed < 60 km/h should be rejected for balance
+            too_slow = sc._execute_tool("overclock_nitro", {})
+            self.assertFalse(too_slow["ok"])
+            self.assertIn("60", too_slow["error"])
+
+            # Valid speed + NOS triggers +40% NOS & 2.5s turbo boost with 30s cooldown
+            raw.speed_kmh = 165.0
+            ok_res = sc._execute_tool("overclock_nitro", {})
+            self.assertTrue(ok_res["ok"])
+            self.assertEqual(ok_res["nos_added_pct"], 40)
+            self.assertAlmostEqual(ok_res["duration_sec"], 2.5, places=1)
+            self.assertEqual(ok_res["cooldown_sec"], 30)
+            self.assertEqual(raw.cmd_type, MW_CMD_OVERCLOCK_NITRO)
+            self.assertAlmostEqual(raw.gps_target[0], 0.40, places=2)
+            self.assertAlmostEqual(raw.gps_target[1], 2.5, places=1)
+            self.assertTrue(sc.audio.is_playing())
+
+            # Immediate retry blocked by 30s cooldown
+            cd_res = sc._execute_tool("overclock_nitro", {})
+            self.assertFalse(cd_res["ok"])
+            self.assertTrue(cd_res.get("on_cooldown"))
+            self.assertGreater(cd_res.get("cooldown_remaining_sec", 0.0), 28.0)
+
+            sc.shm.close()
+        finally:
+            mm.close()
+
+    def test_proactive_copilot_alerts(self):
+        mon = ProactiveAlertMonitor(global_cooldown_sec=8.0)
+
+        # Clean baseline frame (player P1, no roadblocks < 200m ahead, intact tires, no heli)
+        base = make_sample_snapshot()
+        base.player_rank = 1
+        base.racers[0].rank = 2
+        base.racers[1].rank = 1
+        base.roadblocks = [
+            RoadblockSnap(pos=(-1900.0, 18.0, 410.0), dir=(1.0, 0.0, 0.0), dist_m=90.0),  # behind player
+        ]
+        # First call sets baseline silently without false alert
+        self.assertIsNone(mon.check(base, 100.0, MW_LANG_INDONESIA))
+        # Roadblock behind player should NOT trigger
+        self.assertIsNone(mon.check(base, 101.0, MW_LANG_INDONESIA))
+
+        # Roadblock < 200m ahead triggers roadblock_ahead
+        s_rb = make_sample_snapshot()
+        s_rb.player_rank = 1
+        s_rb.racers[0].rank = 2
+        s_rb.racers[1].rank = 1
+        s_rb.roadblocks = [
+            RoadblockSnap(pos=(-1900.0, 18.0, 645.0), dir=(1.0, 0.0, 0.0), dist_m=145.0),
+        ]
+        a_rb = mon.check(s_rb, 102.0, MW_LANG_INDONESIA)
+        self.assertIsNotNone(a_rb)
+        self.assertEqual(a_rb["event"], "roadblock_ahead")
+        self.assertIn("145M", a_rb["hud_banner"])
+
+        # Immediate repeat suppressed by cooldown
+        self.assertIsNone(mon.check(s_rb, 104.0, MW_LANG_INDONESIA))
+
+        # Blown tire triggers priority alert after 3s global spacing
+        s_tire = make_sample_snapshot()
+        s_tire.player_rank = 1
+        s_tire.racers[0].rank = 2
+        s_tire.racers[1].rank = 1
+        s_tire.player_tire_damage = (0, 2, 0, 0)
+        s_tire.player_blown_tires = 1
+        a_tire = mon.check(s_tire, 106.0, MW_LANG_INDONESIA)
+        self.assertIsNotNone(a_tire)
+        self.assertEqual(a_tire["event"], "tire_damaged")
+        self.assertIn("FRONT-RIGHT", a_tire["hud_banner"])
+
+        # Paused game suppresses alerts
+        s_paused = make_sample_snapshot()
+        s_paused.is_paused = True
+        s_paused.heli_present = True
+        self.assertIsNone(mon.check(s_paused, 120.0, MW_LANG_INDONESIA))
+
+        # Helicopter arrival during pursuit fires heli_arrived
+        s_heli = make_sample_snapshot()
+        s_heli.player_rank = 1
+        s_heli.racers[0].rank = 2
+        s_heli.racers[1].rank = 1
+        s_heli.player_tire_damage = (0, 2, 0, 0)
+        s_heli.player_blown_tires = 1
+        s_heli.heli_present = True
+        a_heli = mon.check(s_heli, 120.0, MW_LANG_INDONESIA)
+        self.assertIsNotNone(a_heli)
+        self.assertEqual(a_heli["event"], "heli_arrived")
+
+        # Rival overtakes player from P1 -> P2 triggers rival_overtake_p1_p2 naming Razor
+        s_ot = make_sample_snapshot()
+        s_ot.player_rank = 2
+        s_ot.racers[0].rank = 1  # Razor took P1
+        s_ot.racers[1].rank = 2  # Player dropped to P2
+        s_ot.player_tire_damage = (0, 2, 0, 0)
+        s_ot.player_blown_tires = 1
+        s_ot.heli_present = True
+        a_ot = mon.check(s_ot, 130.0, MW_LANG_INDONESIA)
+        self.assertIsNotNone(a_ot)
+        self.assertEqual(a_ot["event"], "rival_overtake_p1_p2")
+        self.assertEqual(a_ot["rival_name"], "Razor")
+        self.assertIn("RAZOR", a_ot["hud_banner"])
+
+    def test_call_friend_ram_ambush_and_cooldown(self):
+        import numpy as np
+
+        tool_names = [d.name for d in build_tools()[0].function_declarations]
+        self.assertIn("call_friend_ram", tool_names)
+
+        phone_pcm = synthesize_phone_call_sfx()
+        self.assertEqual(len(phone_pcm), int(24000 * 0.340) * 2)
+        self.assertGreater(int(np.max(np.abs(np.frombuffer(phone_pcm, dtype="<i2")))), 100)
+
+        hit_pcm = synthesize_ambush_hit_sfx()
+        self.assertEqual(len(hit_pcm), int(24000 * 0.210) * 2)
+        self.assertGreater(int(np.max(np.abs(np.frombuffer(hit_pcm, dtype="<i2")))), 100)
+
+        shm_name = "Local\\NFSMW_Test_Ambush_Unit"
+        mm = mmap.mmap(-1, EXPECTED_SHM_SIZE, tagname=shm_name)
+        try:
+            addr = ctypes.addressof(ctypes.c_char.from_buffer(mm))
+            raw = MWVoiceSharedMemory.from_address(addr)
+            raw.magic = MW_VOICE_MAGIC
+            raw.version = MW_VOICE_VERSION
+            raw.in_game = 1
+            raw.in_race = 1
+            raw.player_rank = 2
+            raw.racer_count = 3
+            raw.racers[0].rank = 1
+            raw.racers[0].is_player = 0
+            raw.racers[0].name = b"Razor"
+            raw.racers[0].car_model = b"bmwm3gtre46"
+            raw.racers[0].dist_3d = 85.0
+            raw.racers[0].signed_ahead_m = 85.0
+            raw.racers[1].rank = 2
+            raw.racers[1].is_player = 1
+            raw.racers[1].name = b"Player"
+            raw.racers[2].rank = 3
+            raw.racers[2].is_player = 0
+            raw.racers[2].name = b"Bull"
+            raw.in_pursuit = 1
+            raw.cop_count = 1
+            raw.cops[0].dist_m = 45.0
+            raw.cops[0].is_heli = 0
+
+            sc = object.__new__(GeminiVoiceSidecar)
+            sc.shm = SHMClient(name=shm_name)
+            sc.audio = RadioAudioIO(radio_filter=True, volume=1.0)
+            sc._last_snap = None
+            sc._hack_cooldown_until = 0.0
+            sc._overclock_cooldown_until = 0.0
+            sc._ambush_cooldown_until = 0.0
+            sc._current_lang = MW_LANG_INDONESIA
+            sc._subtitles_enabled = True
+            sc._subtitle_parts = []
+
+            res1 = sc._execute_tool("call_friend_ram", {"target": "Razor"})
+            self.assertTrue(res1["ok"])
+            self.assertEqual(res1["target_name"], "Razor")
+            self.assertEqual(res1["duration_sec"], 10)
+            self.assertEqual(res1["cooldown_sec"], 30)
+            self.assertEqual(raw.cmd_type, MW_CMD_CALL_FRIEND_RAM)
+            self.assertEqual(raw.hud_msg, b"Razor")
+            self.assertAlmostEqual(raw.gps_target[0], 10.0, places=1)
+            self.assertTrue(sc.audio.is_playing())
+
+            # Immediate retry blocked by 30s cooldown
+            res2 = sc._execute_tool("call_friend_ram", {"target": "Bull"})
+            self.assertFalse(res2["ok"])
+            self.assertTrue(res2.get("on_cooldown"))
+            self.assertGreater(res2.get("cooldown_remaining_sec", 0.0), 28.0)
+
+            # Once cooldown resets, targeting police works cleanly too
+            sc._ambush_cooldown_until = 0.0
+            res3 = sc._execute_tool("call_friend_ram", {"target": "polisi"})
+            self.assertTrue(res3["ok"])
+            self.assertTrue(res3["is_cop"])
+            self.assertEqual(raw.lang_target, -2)
+
+            sc.shm.close()
+        finally:
+            mm.close()
 
 
 if __name__ == "__main__":

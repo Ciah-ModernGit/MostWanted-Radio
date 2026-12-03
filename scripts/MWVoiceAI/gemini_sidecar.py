@@ -22,13 +22,24 @@ from shm_client import (
     TelemetrySnapshot,
 )
 from tactics import (
+    ProactiveAlertMonitor,
     analyze_nitro,
     analyze_player_finances,
     analyze_pursuit_and_escape,
     analyze_race,
     analyze_vehicles_and_tires,
     match_music_track,
+    resolve_hack_target,
 )
+
+HACK_DURATION_SEC = 3.0
+HACK_COOLDOWN_SEC = 20.0
+OVERCLOCK_DURATION_SEC = 2.5
+OVERCLOCK_COOLDOWN_SEC = 30.0
+OVERCLOCK_NOS_DELTA = 0.40
+OVERCLOCK_MIN_SPEED_KMH = 60.0
+AMBUSH_DURATION_SEC = 10.0
+AMBUSH_COOLDOWN_SEC = 30.0
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 INI_PATH = os.path.abspath(os.path.join(BASE_DIR, "..", "MWVoiceAI.ini"))
@@ -161,7 +172,11 @@ def build_system_instruction(language_id: int) -> str:
             "7. When asked about your car or opponent cars — car models, tires, tire performance tier, rims/wheels, blown/punctured tires, or performance upgrades (engine/turbo/brakes/suspension/NOS) — call `inspect_vehicles_and_tires` and report the exact car model, tire tier, rim name, and any blown tires.\n"
             "8. When asked to play music, search/play a song or artist from YouTube, skip/next, pause/resume/stop, or adjust music volume, call `control_music` (defaults to `source='youtube'`).\n"
             "9. When asked to turn down/up/set the AI radio voice volume OR turn AI on-screen subtitles ON/OFF, call `configure_ai_radio` immediately.\n"
-            "10. If the player asks to switch to Indonesian, call `switch_language` with language='Indonesia'."
+            "10. If the player asks to switch to Indonesian, call `switch_language` with language='Indonesia'.\n"
+            "11. When the driver tells you to hack an enemy or police vehicle and kill/shut down its engine (e.g. 'hack Razor', 'hack P1', 'hack nearest cop', 'hack the car ahead'), ALWAYS call `hack_enemy_vehicle` immediately! If it succeeds, report crisply that the target vehicle has been emergency-braked/disabled for 3 seconds (20s cooldown); if it returns `on_cooldown=true`, report the exact remaining cooldown seconds.\n"
+            "12. When the driver commands Overclock Nitro / Instant Cooling Purge (e.g. 'Overclock Nitro', 'Cooling purge', 'Overboost engine', 'Emergency Nitro boost'), call `overclock_nitro` immediately! It injects +40% NOS + 2.5s controlled turbo overboost (30s cooldown); report either success or the exact remaining cooldown/speed/NOS reason.\n"
+            "13. When you receive a `[PROACTIVE ALERT]` message, immediately deliver a razor-sharp 1-sentence cockpit radio warning based solely on the alert facts without calling any tools.\n"
+            "14. When the driver asks to call a friend/crewmate to ram an enemy or cop vehicle (e.g. 'Call my friend to ram Razor', 'Telepon teman tabrak P1'), ALWAYS call `call_friend_ram(target=...)` immediately! A random crew car will intercept the target for up to 10s before vanishing naturally (30s cooldown); report either dispatch confirmation or exact remaining cooldown seconds."
         )
     return (
         "Kamu adalah 'Crosslink', race engineer balap profesional pria yang tenang, tegas, berwibawa, dan sigap "
@@ -176,7 +191,11 @@ def build_system_instruction(language_id: int) -> str:
         "7. Jika ditanya soal kendaraan lawan atau mobil pemain — merek/model mobil, jenis/tier ban, velg/rims, ban pecah/bocor, atau spek upgrade (mesin/turbo/rem/suspensi/NOS) — panggil `inspect_vehicles_and_tires` lalu laporkan model mobil, tier ban, velg, upgrade, dan status ban secara akurat.\n"
         "8. Jika diminta menyetel musik/lagu (termasuk lagu apa pun dari YouTube), skip/ganti lagu, pause/lanjutkan/hentikan musik, cek lagu yang diputar, atau kecilkan/besarkan volume musik, panggil `control_music` (default `source='youtube'`).\n"
         "9. Jika pemain meminta mengecilkan/membesarkan/mengatur suara radio AI (misal 'kecilkan suara radio karena mengganggu') atau mengaktifkan/menonaktifkan subtitle AI di layar, segera panggil `configure_ai_radio`.\n"
-        "10. Jika pemain meminta ganti ke bahasa Inggris, panggil `switch_language` dengan language='English'."
+        "10. Jika pemain meminta ganti ke bahasa Inggris, panggil `switch_language` dengan language='English'.\n"
+        "11. Jika pemain menyuruh nge-hack kendaraan musuh/lawan atau polisi dan mematikan mesinnya (contoh: 'Woi AI tolong hack kendaraan Razor dan matikan mesinnya', 'hack mobil di depan', 'hack P1', 'hack polisi terdekat'), SEGERA panggil `hack_enemy_vehicle(target=...)`! Jika berhasil, konfirmasikan tegas bahwa kendaraan target direm mendadak & diberhentikan selama 3 detik (cooldown 20 detik); jika masih `on_cooldown=true`, sebutkan sisa detik cooldown-nya.\n"
+        "12. Jika pemain meminta Overclock Nitro / Instant Cooling Purge / Overboost mesin (contoh: 'Overclock Nitro sekarang!', 'Cooling purge!', 'Isi nitro darurat & overboost'), SEGERA panggil `overclock_nitro`! Skill ini mengisi +40% NOS & overboost turbo terkontrol 2,5 detik (cooldown 30 detik).\n"
+        "13. Jika menerima pesan `[ALERT PROAKTIF]`, langsung berikan peringatan radio kilat 1 kalimat tegas sesuai fakta alert tanpa memanggil tool atau basa-basi.\n"
+        "14. Jika pemain meminta menelepon teman untuk menabrak target (contoh: 'Tolong telepon teman saya lalu tabrak si Razor', 'Panggil teman tabrak P1', 'Tabrak polisi pakai teman'), SEGERA panggil `call_friend_ram(target=...)`! Teman akan muncul dengan mobil acak dan memotong jalur target maksimal 10 detik sebelum menghilang alami (cooldown 30 detik); konfirmasikan keberangkatan atau sisa detik cooldown-nya."
     )
 
 
@@ -306,6 +325,42 @@ def build_tools() -> List[types.Tool]:
                 "required": ["language"],
             },
         ),
+        types.FunctionDeclaration(
+            name="hack_enemy_vehicle",
+            description="Hack an enemy racer or police vehicle's ECU to force sudden hard-braking / engine kill for 3 seconds (20-second skill cooldown) and show an on-screen pop-up alert.",
+            parameters_json_schema={
+                "type": "object",
+                "properties": {
+                    "target": {
+                        "type": "string",
+                        "description": "Target racer name (e.g. 'Razor', 'Bull'), rank ('P1', 'P2'), direction ('depan', 'belakang', 'ahead', 'behind'), 'polisi'/'cop', or empty for nearest enemy.",
+                    },
+                    "action": {
+                        "type": "string",
+                        "enum": ["engine_kill"],
+                        "description": "ECU hack action to apply.",
+                    },
+                },
+            },
+        ),
+        types.FunctionDeclaration(
+            name="overclock_nitro",
+            description="Trigger Overclock Nitro / Instant Cooling Purge: immediately charges +40% NOS and grants a controlled 2.5-second turbo overboost (requires NOS installed, speed >= 60 km/h, 30-second cooldown).",
+            parameters_json_schema={"type": "object", "properties": {}},
+        ),
+        types.FunctionDeclaration(
+            name="call_friend_ram",
+            description="Call a street crew friend in a random local vehicle to intercept and ram the specified enemy racer or police car (up to 10 seconds before naturally driving off and despawning; 30-second cooldown).",
+            parameters_json_schema={
+                "type": "object",
+                "properties": {
+                    "target": {
+                        "type": "string",
+                        "description": "Target racer name (e.g. 'Razor', 'Bull'), rank ('P1', 'P2'), direction ('depan', 'belakang', 'ahead', 'behind'), 'polisi'/'cop', or empty for nearest enemy.",
+                    },
+                },
+            },
+        ),
     ]
     return [types.Tool(function_declarations=decls)]
 
@@ -375,6 +430,13 @@ class GeminiVoiceSidecar:
         self._subtitles_enabled: bool = bool(self.ini.get("subtitles_enabled", True))
         self._subtitle_parts: List[str] = []
         self._turn_squelch_played: bool = False
+        self._hack_cooldown_until: float = 0.0
+        self._overclock_cooldown_until: float = 0.0
+        self._ambush_cooldown_until: float = 0.0
+        self._last_slingshot_seq: Optional[int] = None
+        self._last_ambush_hit_seq: Optional[int] = None
+        self._proactive = ProactiveAlertMonitor()
+        self._proactive_in_flight_until: float = 0.0
         self._last_preview_seq: Optional[int] = None
         self._pending_preview: bool = False
         self._preview_trigger_at: float = 0.0
@@ -570,6 +632,108 @@ class GeminiVoiceSidecar:
                 "ok": True,
                 "language": "English" if new_lang == MW_LANG_ENGLISH else "Indonesia",
             }
+        if name == "hack_enemy_vehicle":
+            now = time.monotonic()
+            rem = self._hack_cooldown_until - now
+            if rem > 0.05:
+                return {
+                    "ok": False,
+                    "on_cooldown": True,
+                    "cooldown_remaining_sec": round(rem, 1),
+                    "error": f"Skill Hack masih cooldown {round(rem, 1)} detik.",
+                }
+            target_query = str(args.get("target", "")).strip()
+            res = resolve_hack_target(snap, target_query=target_query)
+            if not res.get("ok"):
+                return res
+
+            t_kind = int(res["target_kind"])
+            t_name = str(res["target_name"])
+            sent = self.shm.send_hack_vehicle(t_kind, t_name, duration_sec=HACK_DURATION_SEC)
+            self.audio.play_hack_sfx()
+            self._hack_cooldown_until = now + HACK_COOLDOWN_SEC
+
+            if self._current_lang == MW_LANG_ENGLISH:
+                popup_text = f"{t_name.upper()} VEHICLE DISABLED FOR {int(HACK_DURATION_SEC)} SECONDS!"
+            else:
+                popup_text = f"KENDARAAN {t_name.upper()} DIBERHENTIKAN {int(HACK_DURATION_SEC)} DETIK!"
+
+            return {
+                "ok": sent,
+                "target_name": t_name,
+                "rank": res.get("rank", 0),
+                "car_model": res.get("car_model", ""),
+                "dist_m": res.get("dist_m", 0.0),
+                "is_cop": bool(res.get("is_cop", False)),
+                "duration_sec": int(HACK_DURATION_SEC),
+                "cooldown_sec": int(HACK_COOLDOWN_SEC),
+                "popup_text": popup_text,
+            }
+        if name == "overclock_nitro":
+            now = time.monotonic()
+            rem = self._overclock_cooldown_until - now
+            if rem > 0.05:
+                return {
+                    "ok": False,
+                    "on_cooldown": True,
+                    "cooldown_remaining_sec": round(rem, 1),
+                    "error": f"Overclock Nitro masih cooldown {round(rem, 1)} detik.",
+                }
+            if snap is None or not snap.in_game:
+                return {"ok": False, "error": "not_in_game"}
+            if not snap.has_nos:
+                return {"ok": False, "error": "Mobil tidak terpasang Nitro (NOS)."}
+            if snap.speed_kmh < OVERCLOCK_MIN_SPEED_KMH:
+                return {
+                    "ok": False,
+                    "error": f"Kecepatan terlalu rendah ({round(snap.speed_kmh, 1)} km/h), butuh minimal 60 km/h untuk Overclock Nitro.",
+                }
+
+            sent = self.shm.send_overclock_nitro(OVERCLOCK_NOS_DELTA, OVERCLOCK_DURATION_SEC)
+            self.audio.play_overclock_sfx()
+            self._overclock_cooldown_until = now + OVERCLOCK_COOLDOWN_SEC
+            return {
+                "ok": sent,
+                "nos_added_pct": int(round(OVERCLOCK_NOS_DELTA * 100)),
+                "duration_sec": OVERCLOCK_DURATION_SEC,
+                "cooldown_sec": int(OVERCLOCK_COOLDOWN_SEC),
+                "popup_text": (
+                    "+40% NITRO PURGE & TURBO OVERBOOST!"
+                    if self._current_lang == MW_LANG_ENGLISH
+                    else "PURGE NITRO +40% & OVERBOOST TURBO!"
+                ),
+            }
+        if name == "call_friend_ram":
+            now = time.monotonic()
+            rem = self._ambush_cooldown_until - now
+            if rem > 0.05:
+                return {
+                    "ok": False,
+                    "on_cooldown": True,
+                    "cooldown_remaining_sec": round(rem, 1),
+                    "error": f"Panggilan teman masih cooldown {round(rem, 1)} detik.",
+                }
+            target_query = str(args.get("target", "")).strip()
+            res = resolve_hack_target(snap, target_query=target_query)
+            if not res.get("ok"):
+                return res
+
+            t_kind = int(res["target_kind"])
+            t_name = str(res["target_name"])
+            sent = self.shm.send_call_friend_ram(t_kind, t_name, duration_sec=AMBUSH_DURATION_SEC)
+            self.audio.play_phone_call_sfx()
+            self._ambush_cooldown_until = now + AMBUSH_COOLDOWN_SEC
+
+            return {
+                "ok": sent,
+                "target_name": t_name,
+                "rank": res.get("rank", 0),
+                "car_model": res.get("car_model", ""),
+                "dist_m": res.get("dist_m", 0.0),
+                "is_cop": bool(res.get("is_cop", False)),
+                "duration_sec": int(AMBUSH_DURATION_SEC),
+                "cooldown_sec": int(AMBUSH_COOLDOWN_SEC),
+            }
         return {"error": f"Unknown tool: {name}"}
 
     async def _run_live_session(self, model_name: str, language_id: int, voice_name: str):
@@ -592,6 +756,8 @@ class GeminiVoiceSidecar:
         self._recording_preview_key = None
         self._recording_preview_buf = bytearray()
         self._turn_squelch_played = False
+        self._proactive.reset()
+        self._proactive_in_flight_until = 0.0
         async with self.client.aio.live.connect(model=model_name, config=cfg) as session:
             log.info("Gemini Live session connected (voice=%s).", active_voice)
             self._sync_status(2, "READY")
@@ -605,6 +771,20 @@ class GeminiVoiceSidecar:
                 prev_ptt = False
                 while not self._stop_event.is_set() and self._reconnect_reason is None:
                     enabled, lang, ptt_held, _, shm_voice, preview_seq, vol_pct = self._poll_state()
+                    if self._last_snap is not None:
+                        s_seq = int(self._last_snap.slipstream_slingshot_seq)
+                        if self._last_slingshot_seq is None:
+                            self._last_slingshot_seq = s_seq
+                        elif s_seq > self._last_slingshot_seq:
+                            self._last_slingshot_seq = s_seq
+                            self.audio.play_slipstream_sfx()
+
+                        ah_seq = int(self._last_snap.ambush_hit_seq)
+                        if self._last_ambush_hit_seq is None:
+                            self._last_ambush_hit_seq = ah_seq
+                        elif ah_seq > self._last_ambush_hit_seq:
+                            self._last_ambush_hit_seq = ah_seq
+                            self.audio.play_ambush_hit_sfx()
                     self.music.set_ducked(bool(ptt_held or self.audio.is_playing()))
                     self._sync_status(
                         2,
@@ -648,6 +828,7 @@ class GeminiVoiceSidecar:
                         self._pending_preview = False
                         self._recording_preview_key = None
                         self._turn_squelch_played = False
+                        self._proactive_in_flight_until = 0.0
                         self._subtitle_parts.clear()
                         self.shm.update_subtitle("", active=False)
                         self.audio.clear_playback()
@@ -712,6 +893,27 @@ class GeminiVoiceSidecar:
                                     ),
                                     turn_complete=True,
                                 )
+                    elif (
+                        not self._pending_preview
+                        and not self._pending_voice_name
+                        and self._recording_preview_key is None
+                        and not self.audio.is_playing()
+                        and time.monotonic() >= self._proactive_in_flight_until
+                        and self._last_snap is not None
+                    ):
+                        alert = self._proactive.check(self._last_snap, time.monotonic(), language_id)
+                        if alert:
+                            self._turn_squelch_played = False
+                            self._proactive_in_flight_until = time.monotonic() + 5.0
+                            self.shm.send_show_hud(alert["hud_banner"])
+                            log.info("Proactive alert [%s]: %s", alert["event"], alert["hud_banner"])
+                            await session.send_client_content(
+                                turns=types.Content(
+                                    role="user",
+                                    parts=[types.Part(text=alert["prompt"])],
+                                ),
+                                turn_complete=True,
+                            )
 
                     await asyncio.sleep(0.010)
 
@@ -743,6 +945,7 @@ class GeminiVoiceSidecar:
                                 self._recording_preview_key = None
                                 self._recording_preview_buf = bytearray()
                                 self._turn_squelch_played = False
+                                self._proactive_in_flight_until = 0.0
                                 self._subtitle_parts.clear()
                                 self.shm.update_subtitle("", active=False)
                             if getattr(content, "model_turn", None) and content.model_turn.parts:
@@ -770,13 +973,17 @@ class GeminiVoiceSidecar:
                                             self.shm.update_subtitle(clean_sub, active=True)
                             if getattr(content, "turn_complete", False):
                                 log.debug("Crosslink turn_complete=True")
+                                was_squelched = self._turn_squelch_played
                                 self._turn_squelch_played = False
+                                self._proactive_in_flight_until = 0.0
                                 if self._recording_preview_key is not None:
                                     if len(self._recording_preview_buf) >= 4800:
                                         self._preview_cache[self._recording_preview_key] = bytes(self._recording_preview_buf)
                                     self._recording_preview_key = None
                                     self._recording_preview_buf = bytearray()
                                 else:
+                                    if was_squelched:
+                                        self.audio.play_radio_squelch_end()
                                     if self._subtitles_enabled and self._subtitle_parts:
                                         clean_sub = sanitize_subtitle("".join(self._subtitle_parts))
                                         if clean_sub:
